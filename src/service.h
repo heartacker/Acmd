@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include <windows.h>
 #include <string>
 #include <atomic>
@@ -25,6 +25,19 @@ public:
 
     // 服务主入口分发
     static void RunService();
+
+    // 检查服务是否已安装
+    static bool IsInstalled();
+
+    // 获取可执行文件的版本数值（64位组合）
+    static ULONGLONG GetFileVersion(const std::wstring& filePath);
+
+    // 将版本数值格式化为可读字符串 (如 1.0.0.1)
+    static std::wstring FormatVersion(ULONGLONG version);
+
+    // 获取默认安装目录（C:\Program Files\ACMD）与可执行程序完整路径
+    static std::wstring GetDefaultInstallDir();
+    static std::wstring GetDefaultInstallExePath();
 
     // 核心零 UAC 提权执行逻辑：在活跃用户会话中拉起管理员终端
     static bool LaunchElevatedProcessOnSession(

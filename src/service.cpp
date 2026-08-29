@@ -3,28 +3,214 @@
 #include <wtsapi32.h>
 #include <userenv.h>
 #include <sddl.h>
+#include <shlobj.h>
 #include <thread>
 #include <vector>
 #include <iostream>
+#include <filesystem>
 
 #pragma comment(lib, "wtsapi32.lib")
 #pragma comment(lib, "userenv.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "version.lib")
 
 namespace ACMD {
 
-bool Service::Install() {
-    WCHAR modulePath[MAX_PATH] = {0};
-    GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
+std::wstring Service::GetDefaultInstallDir() {
+    WCHAR progFiles[MAX_PATH] = {0};
+    if (SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr, SHGFP_TYPE_CURRENT, progFiles) == S_OK) {
+        return std::wstring(progFiles) + L"\\ACMD";
+    }
+    return L"C:\\Program Files\\ACMD";
+}
 
-    std::wstring binPath = L"\"" + std::wstring(modulePath) + L"\" -service";
+std::wstring Service::GetDefaultInstallExePath() {
+    return GetDefaultInstallDir() + L"\\acmd.exe";
+}
+
+ULONGLONG Service::GetFileVersion(const std::wstring& filePath) {
+    DWORD dwHandle = 0;
+    DWORD dwSize = GetFileVersionInfoSizeW(filePath.c_str(), &dwHandle);
+    if (dwSize == 0) {
+        return 0;
+    }
+
+    std::vector<BYTE> data(dwSize);
+    if (!GetFileVersionInfoW(filePath.c_str(), dwHandle, dwSize, data.data())) {
+        return 0;
+    }
+
+    VS_FIXEDFILEINFO* pFileInfo = nullptr;
+    UINT uLen = 0;
+    if (VerQueryValueW(data.data(), L"\\", (LPVOID*)&pFileInfo, &uLen) && pFileInfo && uLen >= sizeof(VS_FIXEDFILEINFO)) {
+        return ((ULONGLONG)pFileInfo->dwFileVersionMS << 32) | pFileInfo->dwFileVersionLS;
+    }
+
+    return 0;
+}
+
+std::wstring Service::FormatVersion(ULONGLONG version) {
+    if (version == 0) {
+        return L"1.0.0.0";
+    }
+    DWORD major = (DWORD)(version >> 48) & 0xFFFF;
+    DWORD minor = (DWORD)(version >> 32) & 0xFFFF;
+    DWORD build = (DWORD)(version >> 16) & 0xFFFF;
+    DWORD rev = (DWORD)(version & 0xFFFF);
+    return std::to_wstring(major) + L"." + std::to_wstring(minor) + L"." +
+           std::to_wstring(build) + L"." + std::to_wstring(rev);
+}
+
+bool Service::IsInstalled() {
+    SC_HANDLE scManager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scManager) {
+        return false;
+    }
+
+    SC_HANDLE service = OpenServiceW(scManager, kServiceName, SERVICE_QUERY_CONFIG);
+    bool installed = (service != nullptr);
+    if (service) {
+        CloseServiceHandle(service);
+    }
+    CloseServiceHandle(scManager);
+    return installed;
+}
+
+bool Service::Install() {
+    WCHAR currentModulePath[MAX_PATH] = {0};
+    GetModuleFileNameW(nullptr, currentModulePath, MAX_PATH);
+    std::wstring currentExe = currentModulePath;
+    ULONGLONG currentVer = GetFileVersion(currentExe);
+
+    std::wstring targetDir = GetDefaultInstallDir();
+    std::wstring targetExe = GetDefaultInstallExePath();
 
     SC_HANDLE scManager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
     if (!scManager) {
         return false;
     }
 
-    SC_HANDLE service = CreateServiceW(
+    SC_HANDLE service = OpenServiceW(scManager, kServiceName, SERVICE_ALL_ACCESS);
+
+    if (service) {
+        // 1. 服务已存在：查询当前已安装服务指向的 EXE 路径和版本
+        DWORD bytesNeeded = 0;
+        QueryServiceConfigW(service, nullptr, 0, &bytesNeeded);
+        std::vector<BYTE> configBuf(bytesNeeded);
+        LPQUERY_SERVICE_CONFIGW pConfig = (LPQUERY_SERVICE_CONFIGW)configBuf.data();
+
+        std::wstring existingExePath = targetExe;
+        if (QueryServiceConfigW(service, pConfig, bytesNeeded, &bytesNeeded) && pConfig->lpBinaryPathName) {
+            std::wstring rawBin = pConfig->lpBinaryPathName;
+            // 去除引号和 -service 参数
+            size_t firstQuote = rawBin.find(L"\"");
+            if (firstQuote != std::wstring::npos) {
+                size_t secondQuote = rawBin.find(L"\"", firstQuote + 1);
+                if (secondQuote != std::wstring::npos) {
+                    existingExePath = rawBin.substr(firstQuote + 1, secondQuote - firstQuote - 1);
+                }
+            } else {
+                size_t space = rawBin.find(L" ");
+                if (space != std::wstring::npos) {
+                    existingExePath = rawBin.substr(0, space);
+                } else {
+                    existingExePath = rawBin;
+                }
+            }
+        }
+
+        ULONGLONG installedVer = GetFileVersion(existingExePath);
+
+        // 如果当前要安装的版本比已安装的版本低 -> 拒绝降级安装！
+        if (currentVer != 0 && installedVer != 0 && currentVer < installedVer) {
+            CloseServiceHandle(service);
+            CloseServiceHandle(scManager);
+
+            std::wstring msg = L"系统中已安装了更高版本的 ACMD 服务 (v" + FormatVersion(installedVer) + L")。\n"
+                               L"当前运行版本 (v" + FormatVersion(currentVer) + L") 较低，已拒绝降级覆盖安装！";
+            MessageBoxW(nullptr, msg.c_str(), L"ACMD 安装已被拒绝", MB_ICONWARNING | MB_OK);
+            return false;
+        }
+
+        // 版本相同或更高 -> 执行平滑更新
+        Stop();
+        Sleep(500);
+
+        // 若当前 exe 路径与目标路径不一致，将新版本文件覆盖拷贝到目标目录
+        if (_wcsicmp(currentExe.c_str(), existingExePath.c_str()) != 0) {
+            std::filesystem::create_directories(std::filesystem::path(existingExePath).parent_path());
+            CopyFileW(currentExe.c_str(), existingExePath.c_str(), FALSE);
+        }
+
+        std::wstring binPath = L"\"" + existingExePath + L"\" -service";
+        ChangeServiceConfigW(
+            service,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_AUTO_START,
+            SERVICE_ERROR_NORMAL,
+            binPath.c_str(),
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            kServiceDisplayName
+        );
+
+        SERVICE_DESCRIPTIONW desc;
+        desc.lpDescription = const_cast<LPWSTR>(kServiceDescription);
+        ChangeServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, &desc);
+
+        SC_ACTION actions[3] = {
+            { SC_ACTION_RESTART, 5000 },
+            { SC_ACTION_RESTART, 5000 },
+            { SC_ACTION_RESTART, 5000 }
+        };
+        SERVICE_FAILURE_ACTIONSW fa = {0};
+        fa.dwResetPeriod = 86400;
+        fa.cActions = 3;
+        fa.lpsaActions = actions;
+        ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, &fa);
+
+        CloseServiceHandle(service);
+        CloseServiceHandle(scManager);
+
+        Start();
+        std::wstring msg = L"ACMD 服务已成功更新并启动！\n当前版本: v" + FormatVersion(currentVer);
+        MessageBoxW(nullptr, msg.c_str(), L"ACMD 服务更新成功", MB_ICONINFORMATION | MB_OK);
+        return true;
+    }
+
+    // 2. 没有安装服务的情况：默认安装至 C:\Program Files\ACMD 并启动服务
+    std::filesystem::create_directories(targetDir);
+
+    // 复制自身到 C:\Program Files\ACMD\acmd.exe
+    if (_wcsicmp(currentExe.c_str(), targetExe.c_str()) != 0) {
+        CopyFileW(currentExe.c_str(), targetExe.c_str(), FALSE);
+    }
+
+    // 将 C:\Program Files\ACMD 添加至系统 PATH 环境变量
+    HKEY hEnvKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", 0, KEY_READ | KEY_WRITE, &hEnvKey) == ERROR_SUCCESS) {
+        WCHAR pathBuf[32768] = {0};
+        DWORD pathSize = sizeof(pathBuf);
+        if (RegQueryValueExW(hEnvKey, L"Path", nullptr, nullptr, (LPBYTE)pathBuf, &pathSize) == ERROR_SUCCESS) {
+            std::wstring fullPath = pathBuf;
+            if (fullPath.find(targetDir) == std::wstring::npos) {
+                if (!fullPath.empty() && fullPath.back() != L';') {
+                    fullPath += L";";
+                }
+                fullPath += targetDir;
+                RegSetValueExW(hEnvKey, L"Path", 0, REG_EXPAND_SZ, (const BYTE*)fullPath.c_str(), (DWORD)((fullPath.length() + 1) * sizeof(wchar_t)));
+                SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment", SMTO_ABORTIFHUNG, 2000, nullptr);
+            }
+        }
+        RegCloseKey(hEnvKey);
+    }
+
+    std::wstring binPath = L"\"" + targetExe + L"\" -service";
+
+    service = CreateServiceW(
         scManager,
         kServiceName,
         kServiceDisplayName,
@@ -41,52 +227,31 @@ bool Service::Install() {
     );
 
     if (!service) {
-        DWORD err = GetLastError();
-        if (err == ERROR_SERVICE_EXISTS) {
-            // 服务已存在：打开现有服务并更新配置（路径、描述等）
-            service = OpenServiceW(scManager, kServiceName, SERVICE_ALL_ACCESS);
-            if (service) {
-                ChangeServiceConfigW(
-                    service,
-                    SERVICE_WIN32_OWN_PROCESS,
-                    SERVICE_AUTO_START,
-                    SERVICE_ERROR_NORMAL,
-                    binPath.c_str(),
-                    nullptr,
-                    nullptr,
-                    nullptr,
-                    nullptr,
-                    nullptr,
-                    kServiceDisplayName
-                );
-            }
-        }
+        CloseServiceHandle(scManager);
+        return false;
     }
 
-    if (service) {
-        SERVICE_DESCRIPTIONW desc;
-        desc.lpDescription = const_cast<LPWSTR>(kServiceDescription);
-        ChangeServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, &desc);
+    SERVICE_DESCRIPTIONW desc;
+    desc.lpDescription = const_cast<LPWSTR>(kServiceDescription);
+    ChangeServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, &desc);
 
-        // 设置崩溃自动重启恢复策略
-        SC_ACTION actions[3] = {
-            { SC_ACTION_RESTART, 5000 },
-            { SC_ACTION_RESTART, 5000 },
-            { SC_ACTION_RESTART, 5000 }
-        };
-        SERVICE_FAILURE_ACTIONSW fa = {0};
-        fa.dwResetPeriod = 86400;
-        fa.cActions = 3;
-        fa.lpsaActions = actions;
-        ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, &fa);
+    SC_ACTION actions[3] = {
+        { SC_ACTION_RESTART, 5000 },
+        { SC_ACTION_RESTART, 5000 },
+        { SC_ACTION_RESTART, 5000 }
+    };
+    SERVICE_FAILURE_ACTIONSW fa = {0};
+    fa.dwResetPeriod = 86400;
+    fa.cActions = 3;
+    fa.lpsaActions = actions;
+    ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, &fa);
 
-        CloseServiceHandle(service);
-    }
-
+    CloseServiceHandle(service);
     CloseServiceHandle(scManager);
 
-    // 尝试立即启动服务
     Start();
+    std::wstring msg = L"ACMD 服务已成功安装至 " + targetDir + L" 并已启动！\n现在直接在任意终端运行 acmd 即可秒开管理员终端。";
+    MessageBoxW(nullptr, msg.c_str(), L"ACMD 安装成功", MB_ICONINFORMATION | MB_OK);
     return true;
 }
 

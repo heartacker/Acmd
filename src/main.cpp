@@ -48,13 +48,7 @@ int WINAPI wWinMain(
                 }
             }
 
-            if (Service::Install()) {
-                MessageBoxW(nullptr, L"ACMD 服务已成功安装并启动！\n现在双击 acmd.exe 即可秒开免 UAC 管理员终端。", L"ACMD 安装成功", MB_ICONINFORMATION | MB_OK);
-                return 0;
-            } else {
-                MessageBoxW(nullptr, L"安装 ACMD 服务失败，请重试！", L"ACMD 错误", MB_ICONERROR | MB_OK);
-                return 1;
-            }
+            return Service::Install() ? 0 : 1;
         } else if (cmd == L"-uninstall" || cmd == L"--uninstall" || cmd == L"/uninstall") {
             // 卸载也同样支持免手动提权
             if (!UACBypass::IsElevated()) {
