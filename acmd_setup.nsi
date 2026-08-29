@@ -82,6 +82,7 @@ Section "MainSection" SEC01
     DetailPrint "正在注册 ACMDService 系统服务..."
     nsExec::Exec 'sc create ACMDService binPath= "\"$INSTDIR\acmd.exe\" -service" start= auto DisplayName= "ACMD (Admit Command) Service"'
     nsExec::Exec 'sc description ACMDService "ACMD 后台服务：为普通用户提供免 UAC 弹窗秒级启动管理员 CMD 和 Windows Terminal 的提权支持。"'
+    nsExec::Exec 'sc failure ACMDService reset= 86400 actions= restart/5000/restart/5000/restart/5000'
     DetailPrint "正在启动 ACMDService 系统服务..."
     nsExec::Exec 'sc start ACMDService'
 

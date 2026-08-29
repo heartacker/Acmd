@@ -18,8 +18,9 @@ if "%INSTALL_DIR:~-1%"=="\" set INSTALL_DIR=%INSTALL_DIR:~0,-1%
 echo [1/3] Registering ACMDService...
 sc stop ACMDService >nul 2>&1
 sc delete ACMDService >nul 2>&1
-sc create ACMDService binPath= """%INSTALL_DIR%\acmd.exe"" -service" start= auto DisplayName= "ACMD (Admit Command) Service"
+sc create ACMDService binPath= "\"%INSTALL_DIR%\acmd.exe\" -service" start= auto DisplayName= "ACMD (Admit Command) Service"
 sc description ACMDService "ACMD Service: Zero-UAC Elevated Terminal Provider"
+sc failure ACMDService reset= 86400 actions= restart/5000/restart/5000/restart/5000
 
 echo [2/3] Starting ACMDService...
 sc start ACMDService
