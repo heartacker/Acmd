@@ -368,17 +368,30 @@ bool Service::Stop() {
         return false;
     }
 
-    SC_HANDLE service = OpenServiceW(scManager, kServiceName, SERVICE_STOP);
+    SC_HANDLE service = OpenServiceW(scManager, kServiceName, SERVICE_STOP | SERVICE_QUERY_STATUS);
     if (!service) {
         CloseServiceHandle(scManager);
         return false;
     }
 
     SERVICE_STATUS status;
-    BOOL success = ControlService(service, SERVICE_CONTROL_STOP, &status);
+    ControlService(service, SERVICE_CONTROL_STOP, &status);
+
+    // 等待服务彻底停止并释放文件句柄
+    SERVICE_STATUS_PROCESS ssp;
+    DWORD bytesNeeded = 0;
+    for (int i = 0; i < 20; ++i) {
+        if (QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp, sizeof(ssp), &bytesNeeded)) {
+            if (ssp.dwCurrentState == SERVICE_STOPPED) {
+                break;
+            }
+        }
+        Sleep(100);
+    }
+
     CloseServiceHandle(service);
     CloseServiceHandle(scManager);
-    return success != FALSE;
+    return true;
 }
 
 bool Service::IsRunning() {
