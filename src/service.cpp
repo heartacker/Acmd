@@ -28,6 +28,43 @@ std::wstring Service::GetDefaultInstallExePath() {
     return GetDefaultInstallDir() + L"\\acmd.exe";
 }
 
+// 在桌面创建快捷方式
+static void CreateAcmdDesktopShortcut(const std::wstring& exePath) {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool coInit = SUCCEEDED(hr);
+
+    IShellLinkW* psl = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (LPVOID*)&psl))) {
+        psl->SetPath(exePath.c_str());
+        psl->SetDescription(L"ACMD - 免 UAC 秒开管理员终端");
+        psl->SetIconLocation(exePath.c_str(), 0);
+
+        IPersistFile* ppf = nullptr;
+        if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, (LPVOID*)&ppf))) {
+            // 1. 尝试公共桌面
+            WCHAR commonDesktop[MAX_PATH] = {0};
+            if (SHGetFolderPathW(nullptr, CSIDL_COMMON_DESKTOPDIRECTORY, nullptr, SHGFP_TYPE_CURRENT, commonDesktop) == S_OK) {
+                std::wstring linkPath = std::wstring(commonDesktop) + L"\\Acmd.lnk";
+                ppf->Save(linkPath.c_str(), TRUE);
+            }
+
+            // 2. 尝试用户桌面
+            WCHAR userDesktop[MAX_PATH] = {0};
+            if (SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, SHGFP_TYPE_CURRENT, userDesktop) == S_OK) {
+                std::wstring linkPath = std::wstring(userDesktop) + L"\\Acmd.lnk";
+                ppf->Save(linkPath.c_str(), TRUE);
+            }
+
+            ppf->Release();
+        }
+        psl->Release();
+    }
+
+    if (coInit) {
+        CoUninitialize();
+    }
+}
+
 ULONGLONG Service::GetFileVersion(const std::wstring& filePath) {
     DWORD dwHandle = 0;
     DWORD dwSize = GetFileVersionInfoSizeW(filePath.c_str(), &dwHandle);
@@ -176,6 +213,7 @@ bool Service::Install() {
         CloseServiceHandle(scManager);
 
         Start();
+        CreateAcmdDesktopShortcut(existingExePath);
         std::wstring msg = L"ACMD 服务已成功更新并启动！\n当前版本: v" + FormatVersion(currentVer);
         MessageBoxW(nullptr, msg.c_str(), L"ACMD 服务更新成功", MB_ICONINFORMATION | MB_OK);
         return true;
@@ -250,7 +288,8 @@ bool Service::Install() {
     CloseServiceHandle(scManager);
 
     Start();
-    std::wstring msg = L"ACMD 服务已成功安装至 " + targetDir + L" 并已启动！\n现在直接在任意终端运行 acmd 即可秒开管理员终端。";
+    CreateAcmdDesktopShortcut(targetExe);
+    std::wstring msg = L"ACMD 服务已成功安装至 " + targetDir + L" 并已启动！\n现在直接在任意终端运行 acmd 或双击桌面 Acmd 图标即可秒开管理员终端。";
     MessageBoxW(nullptr, msg.c_str(), L"ACMD 安装成功", MB_ICONINFORMATION | MB_OK);
     return true;
 }

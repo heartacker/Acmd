@@ -93,9 +93,9 @@ Section "MainSection" SEC01
     ; 5. 创建快捷方式
     SetShellVarContext all
     CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"
-    CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_FULL_NAME}.lnk" "$INSTDIR\acmd.exe" "" "$INSTDIR\acmd.exe" 0
+    CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\Acmd.lnk" "$INSTDIR\acmd.exe" "" "$INSTDIR\acmd.exe" 0
     CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\卸载 ${PRODUCT_NAME}.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\uninstall.exe" 0
-    CreateShortcut "$DESKTOP\${PRODUCT_FULL_NAME}.lnk" "$INSTDIR\acmd.exe" "" "$INSTDIR\acmd.exe" 0
+    CreateShortcut "$DESKTOP\Acmd.lnk" "$INSTDIR\acmd.exe" "" "$INSTDIR\acmd.exe" 0
 
     ; 6. 生成卸载程序
     WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -139,9 +139,10 @@ Section "Uninstall"
     nsExec::Exec 'sc delete ACMDService'
 
     ; 2. 删除快捷方式
-    Delete "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_FULL_NAME}.lnk"
+    Delete "$SMPROGRAMS\${PRODUCT_NAME}\Acmd.lnk"
     Delete "$SMPROGRAMS\${PRODUCT_NAME}\卸载 ${PRODUCT_NAME}.lnk"
     RMDir "$SMPROGRAMS\${PRODUCT_NAME}"
+    Delete "$DESKTOP\Acmd.lnk"
     Delete "$DESKTOP\${PRODUCT_FULL_NAME}.lnk"
 
     ; 3. 从系统 PATH 中移除
