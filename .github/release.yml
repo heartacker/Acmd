@@ -1,0 +1,50 @@
+# .github/release.yml
+# GitHub 原生 Release 日志自动分类与生成规则
+
+changelog:
+  categories:
+    - title: "🚀 核心特性与新功能 (Features)"
+      labels:
+        - "feature"
+        - "enhancement"
+      keywords:
+        - "feat:"
+        - "feature:"
+        - "add"
+    - title: "🐛 问题修复 (Bug Fixes)"
+      labels:
+        - "fix"
+        - "bug"
+      keywords:
+        - "fix:"
+        - "bug:"
+        - "hotfix:"
+    - title: "⚡ 性能与底层优化 (Performance & Improvements)"
+      labels:
+        - "perf"
+        - "optimization"
+      keywords:
+        - "perf:"
+        - "refactor:"
+        - "optimize"
+    - title: "🔧 构建、配置与工程支持 (Build & CI)"
+      labels:
+        - "ci"
+        - "build"
+      keywords:
+        - "ci:"
+        - "build:"
+        - "chore:"
+    - title: "📝 文档更新 (Documentation)"
+      labels:
+        - "documentation"
+        - "docs"
+      keywords:
+        - "docs:"
+        - "doc:"
+  exclude:
+    labels:
+      - "ignore-for-release"
+    keywords:
+      - "merge branch"
+      - "bump version"
