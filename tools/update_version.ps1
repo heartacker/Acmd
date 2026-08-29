@@ -6,7 +6,11 @@ $ErrorActionPreference = "SilentlyContinue"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
-$tag = (git describe --tags --always 2>$null)
+# 1. 获取最近的 tag
+$tag = (git describe --tags --abbrev=0 2>$null)
+if (-not $tag) {
+    $tag = (git describe --tags --always 2>$null)
+}
 if (-not $tag) {
     $tag = "v1.0.0.0"
 }
@@ -20,7 +24,25 @@ $v1 = if ($parts.Length -gt 1 -and $parts[1] -match '^\d+$') { [int]$parts[1] } 
 $v2 = if ($parts.Length -gt 2 -and $parts[2] -match '^\d+$') { [int]$parts[2] } else { 0 }
 $v3 = if ($parts.Length -gt 3 -and $parts[3] -match '^\d+$') { [int]$parts[3] } else { 0 }
 
-$versionStr = "$v0.$v1.$v2.$v3"
+$versionDigits = "$v0.$v1.$v2.$v3"
+$versionStr = $versionDigits
+
+# 2. 判断当前提交是否精准为 tag 点
+$isExactTag = $false
+$exactTag = (git describe --tags --exact-match HEAD 2>$null)
+if ($LASTEXITCODE -eq 0 -and $exactTag) {
+    $isExactTag = $true
+} else {
+    # 不是 tag 点，追加 -dev 标志
+    $versionStr += "-dev"
+}
+
+# 3. 判断工作区是否为 dirty
+$dirtyStatus = (git status --porcelain 2>$null | Where-Object { $_ -notmatch 'resources/version.h' })
+if ($dirtyStatus) {
+    # 存在未提交修改，追加 -dirty 标志
+    $versionStr += "-dirty"
+}
 
 $headerPath = Join-Path $repoRoot "resources\version.h"
 $content = @"
@@ -40,4 +62,4 @@ $content = @"
 
 # 强制以 ASCII/ANSI 编码写入，确保 rc.exe 完美解析
 [System.IO.File]::WriteAllText($headerPath, $content + "`r`n", [System.Text.Encoding]::ASCII)
-Write-Host "[ACMD] Generated version.h for Git tag version: $versionStr"
+Write-Host "[ACMD] Generated version.h for Git version: $versionStr"

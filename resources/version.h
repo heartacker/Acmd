@@ -6,7 +6,7 @@
 #define ACMD_VERSION_BUILD 1
 #define ACMD_VERSION_REVISION 0
 
-#define ACMD_VERSION_STRING "0.0.1.0"
-#define ACMD_VERSION_WIDE_STRING L"0.0.1.0"
+#define ACMD_VERSION_STRING "0.0.1.0-dev-dirty"
+#define ACMD_VERSION_WIDE_STRING L"0.0.1.0-dev-dirty"
 
 #endif // ACMD_VERSION_H

@@ -86,6 +86,24 @@ ULONGLONG Service::GetFileVersion(const std::wstring& filePath) {
     return 0;
 }
 
+std::wstring Service::GetFileVersionString(const std::wstring& filePath) {
+    DWORD dwHandle = 0;
+    DWORD dwSize = GetFileVersionInfoSizeW(filePath.c_str(), &dwHandle);
+    if (dwSize != 0) {
+        std::vector<BYTE> data(dwSize);
+        if (GetFileVersionInfoW(filePath.c_str(), dwHandle, dwSize, data.data())) {
+            // 尝试读取 StringFileInfo 的 FileVersion
+            LPWSTR lpszVersion = nullptr;
+            UINT uLen = 0;
+            if (VerQueryValueW(data.data(), L"\\StringFileInfo\\040904b0\\FileVersion", (LPVOID*)&lpszVersion, &uLen) && lpszVersion && uLen > 0) {
+                return std::wstring(lpszVersion);
+            }
+        }
+    }
+    // 回退到数字格式化
+    return FormatVersion(GetFileVersion(filePath));
+}
+
 std::wstring Service::FormatVersion(ULONGLONG version) {
     if (version == 0) {
         return L"1.0.0.0";
@@ -118,6 +136,7 @@ bool Service::Install() {
     GetModuleFileNameW(nullptr, currentModulePath, MAX_PATH);
     std::wstring currentExe = currentModulePath;
     ULONGLONG currentVer = GetFileVersion(currentExe);
+    std::wstring currentVerStr = GetFileVersionString(currentExe);
 
     std::wstring targetDir = GetDefaultInstallDir();
     std::wstring targetExe = GetDefaultInstallExePath();
@@ -157,14 +176,15 @@ bool Service::Install() {
         }
 
         ULONGLONG installedVer = GetFileVersion(existingExePath);
+        std::wstring installedVerStr = GetFileVersionString(existingExePath);
 
         // 如果当前要安装的版本比已安装的版本低 -> 拒绝降级安装！
         if (currentVer != 0 && installedVer != 0 && currentVer < installedVer) {
             CloseServiceHandle(service);
             CloseServiceHandle(scManager);
 
-            std::wstring msg = L"系统中已安装了更高版本的 ACMD 服务 (v" + FormatVersion(installedVer) + L")。\n"
-                               L"当前运行版本 (v" + FormatVersion(currentVer) + L") 较低，已拒绝降级覆盖安装！";
+            std::wstring msg = L"系统中已安装了更高版本的 ACMD 服务 (" + installedVerStr + L")。\n"
+                               L"当前运行版本 (" + currentVerStr + L") 较旧，已拒绝降级回退到旧版本！";
             MessageBoxW(nullptr, msg.c_str(), L"ACMD 安装已被拒绝", MB_ICONWARNING | MB_OK);
             return false;
         }
@@ -214,7 +234,7 @@ bool Service::Install() {
 
         Start();
         CreateAcmdDesktopShortcut(existingExePath);
-        std::wstring msg = L"ACMD 服务已成功更新并启动！\n当前版本: v" + FormatVersion(currentVer);
+        std::wstring msg = L"ACMD 服务已成功更新并启动！\n当前版本: " + currentVerStr;
         MessageBoxW(nullptr, msg.c_str(), L"ACMD 服务更新成功", MB_ICONINFORMATION | MB_OK);
         return true;
     }

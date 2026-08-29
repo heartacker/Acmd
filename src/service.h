@@ -29,8 +29,11 @@ public:
     // 检查服务是否已安装
     static bool IsInstalled();
 
-    // 获取可执行文件的版本数值（64位组合）
+    // 获取可执行文件的版本数值（64位组合，用于大小判断）
     static ULONGLONG GetFileVersion(const std::wstring& filePath);
+
+    // 获取可执行文件的完整版本字符串 (包含 -dev/-dirty 后缀)
+    static std::wstring GetFileVersionString(const std::wstring& filePath);
 
     // 将版本数值格式化为可读字符串 (如 1.0.0.1)
     static std::wstring FormatVersion(ULONGLONG version);
