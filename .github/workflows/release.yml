@@ -1,0 +1,44 @@
+name: Auto Release on Tag
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build-and-release:
+    name: Build and Publish Release
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository with tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Setup NSIS
+        run: |
+          choco install nsis -y --no-progress
+          echo "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
+
+      - name: Build ACMD Release x64
+        run: |
+          msbuild ACMD.vcxproj /p:Configuration=Release /p:Platform=x64 /m
+
+      - name: Build NSIS Setup Installer
+        run: |
+          makensis.exe acmd_setup.nsi
+
+      - name: Create GitHub Release and Upload Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            bin/x64/Release/acmd.exe
+            acmd_setup.exe
+          generate_release_notes: true
