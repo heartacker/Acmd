@@ -1,8 +1,7 @@
 @echo off
 chcp 65001 >nul
 title ACMD Build Script
-echo [ACMD] Extracting Git tag version...
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\update_version.ps1"
+echo [ACMD] Building Release x64...
 
 set MSBUILD=D:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe
 if not exist "%MSBUILD%" (

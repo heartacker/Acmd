@@ -1,5 +1,6 @@
-# tools/update_version.ps1
-# 从 git tag 动态提取版本号并生成 resources/version.h
+param(
+    [string]$TargetHeader = ""
+)
 
 $ErrorActionPreference = "SilentlyContinue"
 
@@ -38,13 +39,21 @@ if ($LASTEXITCODE -eq 0 -and $exactTag) {
 }
 
 # 3. 判断工作区是否为 dirty
-$dirtyStatus = (git status --porcelain 2>$null | Where-Object { $_ -notmatch 'resources/version.h' })
+$dirtyStatus = (git status --porcelain 2>$null)
 if ($dirtyStatus) {
     # 存在未提交修改，追加 -dirty 标志
     $versionStr += "-dirty"
 }
 
-$headerPath = Join-Path $repoRoot "resources\version.h"
+if (-not $TargetHeader) {
+    $TargetHeader = Join-Path $repoRoot "obj\version.h"
+}
+
+$parentDir = Split-Path -Parent $TargetHeader
+if (-not (Test-Path $parentDir)) {
+    New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+}
+
 $content = @"
 #ifndef ACMD_VERSION_H
 #define ACMD_VERSION_H
@@ -61,5 +70,5 @@ $content = @"
 "@
 
 # 强制以 ASCII/ANSI 编码写入，确保 rc.exe 完美解析
-[System.IO.File]::WriteAllText($headerPath, $content + "`r`n", [System.Text.Encoding]::ASCII)
-Write-Host "[ACMD] Generated version.h for Git version: $versionStr"
+[System.IO.File]::WriteAllText($TargetHeader, $content + "`r`n", [System.Text.Encoding]::ASCII)
+Write-Host "[ACMD] Generated version.h ($versionStr) at $TargetHeader"
