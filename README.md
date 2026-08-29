@@ -1,4 +1,4 @@
-﻿# ACMD (Admit Command)
+# ACMD (Admit Command)
 
 **ACMD** 是一个轻量、高效的 Windows 免 UAC 秒级提权终端启动工具。
 
@@ -109,9 +109,12 @@ ACMD/
 
 ## 🚀 快速使用
 
-### 1. 初次安装服务
-- 右键点击 **`安装服务(管理员运行).bat`**，选择 **以管理员身份运行**。
-- 脚本会自动注册 `ACMDService` 并将 ACMD 所在目录加入用户环境变量 `PATH`。
+### 1. 一键免 UAC 安装服务（无需手动管理员权限）
+- 直接在终端中执行：
+  ```cmd
+  acmd.exe --install
+  ```
+- **黑客提权引擎（UAC Bypass）** 会自动在后台利用 `ICMLuaUtil` COM / `fodhelper` 级联提权手段，自动完成系统服务注册与启动，**无需手动右键以管理员身份运行**。
 
 ### 2. 日常使用
 - **方式一（双击运行）**：
@@ -129,8 +132,8 @@ ACMD/
 | `acmd --cmd` | 强制拉起管理员 CMD 终端 |
 | `acmd --wt` | 强制拉起管理员 Windows Terminal 终端 |
 | `acmd -c <命令>` | 在管理员终端中执行指定命令（例如：`acmd -c ipconfig /all`） |
-| `acmd -install` | 安装并注册后台系统服务（需管理员权限） |
-| `acmd -uninstall` | 停止并卸载后台服务（需管理员权限） |
+| `acmd --install` | **自动免 UAC 提权**安装并注册后台系统服务 |
+| `acmd --uninstall` | **自动免 UAC 提权**停止并卸载后台服务 |
 | `acmd -service` | 供 Windows 服务控制管理器调用的服务入口 |
 
 ---

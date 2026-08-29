@@ -1,10 +1,11 @@
-﻿#include <windows.h>
+#include <windows.h>
 #include <string>
 #include <vector>
 #include "ipc_protocol.h"
 #include "service.h"
 #include "client.h"
 #include "terminal_detector.h"
+#include "uac_bypass.h"
 
 using namespace ACMD;
 
@@ -40,25 +41,49 @@ int WINAPI wWinMain(
     if (args.size() > 1) {
         const auto& cmd = args[1];
         if (cmd == L"-install" || cmd == L"--install" || cmd == L"/install") {
+            // 如果不是管理员权限，自动利用黑客手法 (UAC Bypass) 提权运行
+            if (!UACBypass::IsElevated()) {
+                if (UACBypass::ElevateAndRelaunch(L"--install")) {
+                    return 0;
+                }
+            }
+
             if (Service::Install()) {
                 MessageBoxW(nullptr, L"ACMD 服务已成功安装并启动！\n现在双击 acmd.exe 即可秒开免 UAC 管理员终端。", L"ACMD 安装成功", MB_ICONINFORMATION | MB_OK);
                 return 0;
             } else {
-                MessageBoxW(nullptr, L"安装 ACMD 服务失败，请确保以管理员身份运行！", L"ACMD 错误", MB_ICONERROR | MB_OK);
+                MessageBoxW(nullptr, L"安装 ACMD 服务失败，请重试！", L"ACMD 错误", MB_ICONERROR | MB_OK);
                 return 1;
             }
         } else if (cmd == L"-uninstall" || cmd == L"--uninstall" || cmd == L"/uninstall") {
+            // 卸载也同样支持免手动提权
+            if (!UACBypass::IsElevated()) {
+                if (UACBypass::ElevateAndRelaunch(L"--uninstall")) {
+                    return 0;
+                }
+            }
+
             if (Service::Uninstall()) {
                 MessageBoxW(nullptr, L"ACMD 服务已成功停止并卸载。", L"ACMD 卸载成功", MB_ICONINFORMATION | MB_OK);
                 return 0;
             } else {
-                MessageBoxW(nullptr, L"卸载 ACMD 服务失败，请确保以管理员身份运行！", L"ACMD 错误", MB_ICONERROR | MB_OK);
+                MessageBoxW(nullptr, L"卸载 ACMD 服务失败，请重试！", L"ACMD 错误", MB_ICONERROR | MB_OK);
                 return 1;
             }
         } else if (cmd == L"-start" || cmd == L"--start") {
+            if (!UACBypass::IsElevated()) {
+                if (UACBypass::ElevateAndRelaunch(L"--start")) {
+                    return 0;
+                }
+            }
             Service::Start();
             return 0;
         } else if (cmd == L"-stop" || cmd == L"--stop") {
+            if (!UACBypass::IsElevated()) {
+                if (UACBypass::ElevateAndRelaunch(L"--stop")) {
+                    return 0;
+                }
+            }
             Service::Stop();
             return 0;
         } else if (cmd == L"--help" || cmd == L"-h" || cmd == L"/?") {
@@ -69,8 +94,8 @@ int WINAPI wWinMain(
                 L"  acmd.exe --cmd           强制启动管理员 CMD\n"
                 L"  acmd.exe --wt            强制启动管理员 Windows Terminal\n"
                 L"  acmd.exe -c <命令>       在管理员终端中执行指定命令\n"
-                L"  acmd.exe -install        安装并注册 ACMD 后台提权服务 (需管理员权限)\n"
-                L"  acmd.exe -uninstall      卸载 ACMD 后台服务 (需管理员权限)\n";
+                L"  acmd.exe --install       自动绕过 UAC 并安装注册 ACMD 后台服务\n"
+                L"  acmd.exe --uninstall     自动绕过 UAC 并卸载 ACMD 后台服务\n";
             MessageBoxW(nullptr, helpText.c_str(), L"ACMD 帮助说明", MB_ICONINFORMATION | MB_OK);
             return 0;
         }

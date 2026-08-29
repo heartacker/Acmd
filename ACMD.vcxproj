@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|x64">
@@ -121,6 +121,7 @@
     <ClInclude Include="src\terminal_detector.h" />
     <ClInclude Include="src\service.h" />
     <ClInclude Include="src\client.h" />
+    <ClInclude Include="src\uac_bypass.h" />
     <ClInclude Include="resources\resource.h" />
   </ItemGroup>
   <ItemGroup>
@@ -128,6 +129,7 @@
     <ClCompile Include="src\terminal_detector.cpp" />
     <ClCompile Include="src\service.cpp" />
     <ClCompile Include="src\client.cpp" />
+    <ClCompile Include="src\uac_bypass.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="resources\ACMD.rc" />
