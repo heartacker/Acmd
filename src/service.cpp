@@ -1,4 +1,4 @@
-﻿#include "service.h"
+#include "service.h"
 #include "terminal_detector.h"
 #include <wtsapi32.h>
 #include <userenv.h>
@@ -19,7 +19,7 @@ bool Service::Install() {
 
     std::wstring binPath = L"\"" + std::wstring(modulePath) + L"\" -service";
 
-    SC_HANDLE scManager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE);
+    SC_HANDLE scManager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
     if (!scManager) {
         return false;
     }
@@ -42,18 +42,50 @@ bool Service::Install() {
 
     if (!service) {
         DWORD err = GetLastError();
-        CloseServiceHandle(scManager);
-        return (err == ERROR_SERVICE_EXISTS);
+        if (err == ERROR_SERVICE_EXISTS) {
+            // 服务已存在：打开现有服务并更新配置（路径、描述等）
+            service = OpenServiceW(scManager, kServiceName, SERVICE_ALL_ACCESS);
+            if (service) {
+                ChangeServiceConfigW(
+                    service,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    binPath.c_str(),
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    kServiceDisplayName
+                );
+            }
+        }
     }
 
-    SERVICE_DESCRIPTIONW desc;
-    desc.lpDescription = const_cast<LPWSTR>(kServiceDescription);
-    ChangeServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, &desc);
+    if (service) {
+        SERVICE_DESCRIPTIONW desc;
+        desc.lpDescription = const_cast<LPWSTR>(kServiceDescription);
+        ChangeServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, &desc);
 
-    CloseServiceHandle(service);
+        // 设置崩溃自动重启恢复策略
+        SC_ACTION actions[3] = {
+            { SC_ACTION_RESTART, 5000 },
+            { SC_ACTION_RESTART, 5000 },
+            { SC_ACTION_RESTART, 5000 }
+        };
+        SERVICE_FAILURE_ACTIONSW fa = {0};
+        fa.dwResetPeriod = 86400;
+        fa.cActions = 3;
+        fa.lpsaActions = actions;
+        ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, &fa);
+
+        CloseServiceHandle(service);
+    }
+
     CloseServiceHandle(scManager);
 
-    // 尝试立即启动
+    // 尝试立即启动服务
     Start();
     return true;
 }
