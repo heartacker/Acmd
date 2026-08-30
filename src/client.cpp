@@ -1,4 +1,4 @@
-﻿#include "client.h"
+#include "client.h"
 #include "service.h"
 #include "terminal_detector.h"
 #include <shellapi.h>
@@ -10,12 +10,13 @@ namespace ACMD {
 
 bool Client::Launch(
     TerminalPreference preference,
+    ExecMode execMode,
     const std::wstring& customCommand,
     const std::wstring& workingDirectory,
     std::wstring* outLaunchedTerminal
 ) {
     // 1. 优先尝试通过命名管道零 UAC 请求后台服务
-    if (LaunchViaPipe(preference, customCommand, workingDirectory, outLaunchedTerminal)) {
+    if (LaunchViaPipe(preference, execMode, customCommand, workingDirectory, outLaunchedTerminal)) {
         return true;
     }
 
@@ -23,17 +24,18 @@ bool Client::Launch(
     if (!Service::IsRunning()) {
         Service::Start();
         Sleep(300);
-        if (LaunchViaPipe(preference, customCommand, workingDirectory, outLaunchedTerminal)) {
+        if (LaunchViaPipe(preference, execMode, customCommand, workingDirectory, outLaunchedTerminal)) {
             return true;
         }
     }
 
     // 3. 服务未安装或无法连接时，执行降级回退 (带 UAC 弹窗)
-    return LaunchFallback(preference, customCommand, workingDirectory, outLaunchedTerminal);
+    return LaunchFallback(preference, execMode, customCommand, workingDirectory, outLaunchedTerminal);
 }
 
 bool Client::LaunchViaPipe(
     TerminalPreference preference,
+    ExecMode execMode,
     const std::wstring& customCommand,
     const std::wstring& workingDirectory,
     std::wstring* outLaunchedTerminal
@@ -59,6 +61,7 @@ bool Client::LaunchViaPipe(
     LaunchRequest req = {0};
     req.structSize = sizeof(req);
     req.preference = preference;
+    req.execMode = execMode;
 
     // 获取当前工作目录（如果调用者未显式传递）
     std::wstring effectiveWorkDir = workingDirectory;
@@ -94,6 +97,7 @@ bool Client::LaunchViaPipe(
 
 bool Client::LaunchFallback(
     TerminalPreference preference,
+    ExecMode execMode,
     const std::wstring& customCommand,
     const std::wstring& workingDirectory,
     std::wstring* outLaunchedTerminal
@@ -115,6 +119,7 @@ bool Client::LaunchFallback(
         effectiveWorkDir = curDir;
     }
 
+    std::wstring cmdSwitch = (execMode == ExecMode::kCloseAfterRun) ? L"/c" : L"/k";
     HINSTANCE hInst = nullptr;
 
     if (useWT) {
@@ -128,7 +133,7 @@ bool Client::LaunchFallback(
         }
         if (!customCommand.empty()) {
             if (!params.empty()) params += L" ";
-            params += L"cmd.exe /k \"" + customCommand + L"\"";
+            params += L"cmd.exe " + cmdSwitch + L" " + customCommand;
         }
 
         hInst = ShellExecuteW(
@@ -146,7 +151,7 @@ bool Client::LaunchFallback(
 
         std::wstring params;
         if (!customCommand.empty()) {
-            params = L"/k \"" + customCommand + L"\"";
+            params = cmdSwitch + L" " + customCommand;
         }
 
         std::wstring cmdPath = TerminalDetector::GetSystemCmdPath();

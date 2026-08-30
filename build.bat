@@ -11,7 +11,7 @@ if exist "%VSWHERE%" (
     )
 )
 
-if not defined MSBUILD (
+if "%MSBUILD%"=="" (
     if exist "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe" (
         set "MSBUILD=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe"
     ) else if exist "D:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe" (
@@ -30,4 +30,31 @@ if %errorlevel% neq 0 (
 
 copy /y "%~dp0bin\x64\Release\acmd.exe" "%~dp0acmd.exe" >nul
 echo [SUCCESS] Build completed successfully: %~dp0acmd.exe
+echo.
+
+REM Auto-detect NSIS (makensis.exe) for packaging
+set "MAKENSIS="
+where makensis.exe >nul 2>nul
+if %errorlevel% equ 0 set "MAKENSIS=makensis.exe"
+if "%MAKENSIS%"=="" if exist "C:\Program Files (x86)\NSIS\makensis.exe" set "MAKENSIS=C:\Program Files (x86)\NSIS\makensis.exe"
+if "%MAKENSIS%"=="" if exist "C:\Program Files\NSIS\makensis.exe" set "MAKENSIS=C:\Program Files\NSIS\makensis.exe"
+if "%MAKENSIS%"=="" if exist "D:\Program Files (x86)\NSIS\makensis.exe" set "MAKENSIS=D:\Program Files (x86)\NSIS\makensis.exe"
+if "%MAKENSIS%"=="" if exist "D:\Program Files\NSIS\makensis.exe" set "MAKENSIS=D:\Program Files\NSIS\makensis.exe"
+
+if "%MAKENSIS%"=="" goto :no_nsis
+
+echo [ACMD] Packaging NSIS installer: acmd_setup.exe ...
+"%MAKENSIS%" /V2 "%~dp0acmd_setup.nsi"
+if %errorlevel% equ 0 (
+    echo [SUCCESS] Installer generated: %~dp0acmd_setup.exe
+) else (
+    echo [WARNING] NSIS packaging failed!
+)
+goto :build_done
+
+:no_nsis
+echo [INFO] NSIS (makensis.exe) not found. Skipped installer packaging.
+echo        To build acmd_setup.exe, please install NSIS or run: winget install NSIS.NSIS
+
+:build_done
 echo.

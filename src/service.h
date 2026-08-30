@@ -45,6 +45,7 @@ public:
     // 核心零 UAC 提权执行逻辑：在活跃用户会话中拉起管理员终端
     static bool LaunchElevatedProcessOnSession(
         TerminalPreference preference,
+        ExecMode execMode,
         const std::wstring& customCommand,
         const std::wstring& workingDirectory,
         std::wstring* outLaunchedTerminal = nullptr,

@@ -465,7 +465,7 @@ VOID WINAPI Service::SvcCtrlHandler(DWORD dwCtrl) {
 
         case kControlLaunch:
             // 通过标准控制码秒开
-            LaunchElevatedProcessOnSession(TerminalPreference::kAuto, L"", L"");
+            LaunchElevatedProcessOnSession(TerminalPreference::kAuto, ExecMode::kInteractive, L"", L"");
             break;
 
         case SERVICE_CONTROL_INTERROGATE:
@@ -566,6 +566,7 @@ void Service::PipeServerLoop() {
 
                 resp.success = LaunchElevatedProcessOnSession(
                     req.preference,
+                    req.execMode,
                     customCmd,
                     workDir,
                     &launchedTerm,
@@ -612,6 +613,7 @@ void Service::SvcRun() {
 
 bool Service::LaunchElevatedProcessOnSession(
     TerminalPreference preference,
+    ExecMode execMode,
     const std::wstring& customCommand,
     const std::wstring& workingDirectory,
     std::wstring* outLaunchedTerminal,
@@ -686,6 +688,7 @@ bool Service::LaunchElevatedProcessOnSession(
     std::wstring terminalName;
     std::wstring cmdLine = TerminalDetector::BuildCommandLine(
         preference,
+        execMode,
         customCommand,
         workingDirectory,
         &terminalName

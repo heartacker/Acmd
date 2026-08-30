@@ -131,9 +131,11 @@ ACMD/
 | `acmd` | 默认启动：优先拉起 Windows Terminal，若未安装则拉起 CMD |
 | `acmd --cmd` | 强制拉起管理员 CMD 终端 |
 | `acmd --wt` | 强制拉起管理员 Windows Terminal 终端 |
-| `acmd -c <命令>` | 在管理员终端中执行指定命令（例如：`acmd -c ipconfig /all`） |
+| `acmd /c <命令>` / `acmd -c <命令>` | **复刻 cmd /c**：在管理员终端中执行指定命令，**执行完后立即退出** |
+| `acmd /k <命令>` / `acmd -k <命令>` | **复刻 cmd /k**：在管理员终端中执行指定命令，**执行完后保留窗口** |
 | `acmd --install` | **自动免 UAC 提权**安装并注册后台系统服务 |
 | `acmd --uninstall` | **自动免 UAC 提权**停止并卸载后台服务 |
+| `acmd --start` / `acmd --stop` | 启动 / 停止后台服务 |
 | `acmd -service` | 供 Windows 服务控制管理器调用的服务入口 |
 
 ---

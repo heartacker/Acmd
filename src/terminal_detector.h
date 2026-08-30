@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include <windows.h>
 #include <string>
 #include "ipc_protocol.h"
@@ -13,6 +13,7 @@ public:
     // 构建启动命令行
     static std::wstring BuildCommandLine(
         TerminalPreference preference,
+        ExecMode execMode,
         const std::wstring& customCommand,
         const std::wstring& workingDirectory,
         std::wstring* outTerminalName = nullptr

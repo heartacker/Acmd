@@ -477,3 +477,7 @@ $RECYCLE.BIN/
 
 .agents/
 .codex
+localtest/
+test_*.txt
+*.test
+acmd_setup.exe

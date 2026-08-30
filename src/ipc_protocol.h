@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include <windows.h>
 #include <string>
 
@@ -20,12 +20,19 @@ enum class TerminalPreference : DWORD {
     kCustom = 3    // 自定义执行命令
 };
 
+enum class ExecMode : DWORD {
+    kInteractive = 0,   // 无命令，纯交互终端
+    kCloseAfterRun = 1, // /c 模式：执行后退出
+    kKeepAfterRun = 2   // /k 模式：执行后保留窗口
+};
+
 #pragma pack(push, 1)
 struct LaunchRequest {
     DWORD structSize;
     TerminalPreference preference;
+    ExecMode execMode;
     WCHAR workingDirectory[MAX_PATH];
-    WCHAR customCommand[1024];
+    WCHAR customCommand[2048];
 };
 
 struct LaunchResponse {

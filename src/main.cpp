@@ -80,47 +80,94 @@ int WINAPI wWinMain(
             }
             Service::Stop();
             return 0;
-        } else if (cmd == L"--help" || cmd == L"-h" || cmd == L"/?") {
+        } else if (cmd == L"--help" || cmd == L"-h" || cmd == L"/?" || cmd == L"-?") {
             std::wstring helpText =
                 L"ACMD (Admit Command) - 免 UAC 秒开管理员终端工具\n\n"
                 L"用法:\n"
                 L"  acmd.exe                 直接启动管理员终端 (优先 WT，回退 CMD)\n"
                 L"  acmd.exe --cmd           强制启动管理员 CMD\n"
                 L"  acmd.exe --wt            强制启动管理员 Windows Terminal\n"
-                L"  acmd.exe -c <命令>       在管理员终端中执行指定命令\n"
+                L"  acmd.exe /c <命令>       在管理员终端中执行指定命令，执行完后立即退出\n"
+                L"  acmd.exe /k <命令>       在管理员终端中执行指定命令，执行完后保留窗口\n"
+                L"  acmd.exe -c <命令>       等同于 /c\n"
+                L"  acmd.exe -k <命令>       等同于 /k\n\n"
+                L"服务管理:\n"
                 L"  acmd.exe --install       自动绕过 UAC 并安装注册 ACMD 后台服务\n"
-                L"  acmd.exe --uninstall     自动绕过 UAC 并卸载 ACMD 后台服务\n";
+                L"  acmd.exe --uninstall     自动绕过 UAC 并卸载 ACMD 后台服务\n"
+                L"  acmd.exe --start         启动 ACMD 后台服务\n"
+                L"  acmd.exe --stop          停止 ACMD 后台服务\n";
             MessageBoxW(nullptr, helpText.c_str(), L"ACMD 帮助说明", MB_ICONINFORMATION | MB_OK);
             return 0;
         }
     }
 
-    // 3. 客户端启动模式：解析偏好与自定义参数
+    // 3. 客户端启动模式：解析偏好、执行模式与自定义命令
     TerminalPreference preference = TerminalPreference::kAuto;
+    ExecMode execMode = ExecMode::kInteractive;
     std::wstring customCommand;
-    size_t startIndex = 1;
 
-    if (args.size() > 1) {
-        if (args[1] == L"--cmd" || args[1] == L"-cmd") {
+    // 解析偏好和命令开关，同时提取原始命令行以避免破坏引号
+    int cmdSwitchArgIndex = -1;
+    for (size_t i = 1; i < args.size(); ++i) {
+        const auto& arg = args[i];
+        if (arg == L"--cmd" || arg == L"-cmd") {
             preference = TerminalPreference::kForceCMD;
-            startIndex = 2;
-        } else if (args[1] == L"--wt" || args[1] == L"-wt") {
+        } else if (arg == L"--wt" || arg == L"-wt") {
             preference = TerminalPreference::kForceWT;
-            startIndex = 2;
-        } else if (args[1] == L"-c" || args[1] == L"/c" || args[1] == L"-k") {
-            startIndex = 2;
+        } else if (arg == L"/c" || arg == L"-c" || arg == L"/C" || arg == L"-C") {
+            execMode = ExecMode::kCloseAfterRun;
+            cmdSwitchArgIndex = static_cast<int>(i);
+            break; // /c 后面全部视作要执行的命令
+        } else if (arg == L"/k" || arg == L"-k" || arg == L"/K" || arg == L"-K") {
+            execMode = ExecMode::kKeepAfterRun;
+            cmdSwitchArgIndex = static_cast<int>(i);
+            break; // /k 后面全部视作要执行的命令
+        }
+    }
+
+    if (cmdSwitchArgIndex != -1) {
+        // 从原始命令行完整提取 /c 或 /k 之后的内容，保留原始双引号与特殊符号
+        std::wstring rawCmdLine = GetCommandLineW();
+        // 查找开关在原始命令行中的位置
+        const auto& switchStr = args[cmdSwitchArgIndex];
+        size_t pos = 0;
+        while ((pos = rawCmdLine.find(switchStr, pos)) != std::wstring::npos) {
+            // 确保找到的是独立参数（前后是空格或边界）
+            bool leftBoundary = (pos == 0 || iswspace(rawCmdLine[pos - 1]));
+            bool rightBoundary = (pos + switchStr.length() >= rawCmdLine.length() || iswspace(rawCmdLine[pos + switchStr.length()]));
+            if (leftBoundary && rightBoundary) {
+                size_t cmdStart = pos + switchStr.length();
+                while (cmdStart < rawCmdLine.length() && iswspace(rawCmdLine[cmdStart])) {
+                    cmdStart++;
+                }
+                if (cmdStart < rawCmdLine.length()) {
+                    customCommand = rawCmdLine.substr(cmdStart);
+                }
+                break;
+            }
+            pos += switchStr.length();
         }
 
-        // 拼接后续自定义命令
-        for (size_t i = startIndex; i < args.size(); ++i) {
-            if (!customCommand.empty()) {
-                customCommand += L" ";
+        // 如果通过原始命令行查找失败，回退到 argv 拼接
+        if (customCommand.empty() && static_cast<size_t>(cmdSwitchArgIndex + 1) < args.size()) {
+            for (size_t i = cmdSwitchArgIndex + 1; i < args.size(); ++i) {
+                if (!customCommand.empty()) {
+                    customCommand += L" ";
+                }
+                if (args[i].find(L' ') != std::wstring::npos) {
+                    customCommand += L"\"" + args[i] + L"\"";
+                } else {
+                    customCommand += args[i];
+                }
             }
-            if (args[i].find(L' ') != std::wstring::npos) {
-                customCommand += L"\"" + args[i] + L"\"";
-            } else {
-                customCommand += args[i];
-            }
+        }
+    }
+
+    // 如果指定了 customCommand 但外层被双引号包围且内部没有成对引号破坏，可以去掉一层外围引号或直接透传
+    if (customCommand.length() >= 2 && customCommand.front() == L'"' && customCommand.back() == L'"') {
+        // 仅当只有首尾引号时脱去外层引号，让 cmd.exe /c "..." 自然处理
+        if (customCommand.find(L'"', 1) == customCommand.length() - 1) {
+            customCommand = customCommand.substr(1, customCommand.length() - 2);
         }
     }
 
@@ -129,7 +176,7 @@ int WINAPI wWinMain(
     GetCurrentDirectoryW(MAX_PATH, curDir);
 
     std::wstring launchedTerm;
-    bool success = Client::Launch(preference, customCommand, curDir, &launchedTerm);
+    bool success = Client::Launch(preference, execMode, customCommand, curDir, &launchedTerm);
 
     if (!success) {
         MessageBoxW(

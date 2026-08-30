@@ -1,4 +1,4 @@
-﻿#include "terminal_detector.h"
+#include "terminal_detector.h"
 #include <filesystem>
 #include <vector>
 #include <shlwapi.h>
@@ -64,6 +64,7 @@ std::wstring TerminalDetector::GetSystemCmdPath() {
 
 std::wstring TerminalDetector::BuildCommandLine(
     TerminalPreference preference,
+    ExecMode execMode,
     const std::wstring& customCommand,
     const std::wstring& workingDirectory,
     std::wstring* outTerminalName
@@ -78,6 +79,7 @@ std::wstring TerminalDetector::BuildCommandLine(
         useWT = IsWindowsTerminalAvailable();
     }
 
+    std::wstring cmdSwitch = (execMode == ExecMode::kCloseAfterRun) ? L"/c" : L"/k";
     std::wstring cmdLine;
 
     if (useWT) {
@@ -93,7 +95,7 @@ std::wstring TerminalDetector::BuildCommandLine(
         }
 
         if (!customCommand.empty()) {
-            cmdLine += L" cmd.exe /k \"" + customCommand + L"\"";
+            cmdLine += L" cmd.exe " + cmdSwitch + L" " + customCommand;
         }
     } else {
         if (outTerminalName) {
@@ -104,7 +106,7 @@ std::wstring TerminalDetector::BuildCommandLine(
         cmdLine = L"\"" + cmdPath + L"\"";
 
         if (!customCommand.empty()) {
-            cmdLine += L" /k \"" + customCommand + L"\"";
+            cmdLine += L" " + cmdSwitch + L" " + customCommand;
         }
     }
 
