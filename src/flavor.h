@@ -1,0 +1,78 @@
+#pragma once
+#include <windows.h>
+#include <shlwapi.h>
+#include <wchar.h>
+
+namespace ACMD {
+
+// ---------------------------------------------------------------------------
+// 应用形态:同一份二进制按 exe 名称表现为两种独立产品
+//   acmd.exe  —— 默认拉起管理员 CMD(cmd 习惯)
+//   apwsh.exe —— 默认拉起管理员 PowerShell(pwsh 习惯)
+// 两种形态各自拥有独立的服务、命名管道、安装目录与快捷方式,可同时安装。
+// ---------------------------------------------------------------------------
+enum class AppFlavor : DWORD {
+    kCmd = 0,        // acmd.exe
+    kPowerShell = 1, // apwsh.exe
+};
+
+// 目标 shell 种类(构建最终命令行时使用)
+enum class ShellKind : DWORD {
+    kCmd = 0,        // cmd.exe
+    kPowerShell = 1, // pwsh.exe(优先)/ powershell.exe(回退)
+};
+
+// 单一形态的全部身份信息
+struct FlavorInfo {
+    PCWSTR exeName;            // acmd.exe / apwsh.exe
+    PCWSTR productName;        // ACMD / APWSH
+    PCWSTR installDirName;     // Program Files 下的目录名:ACMD / APWSH
+    PCWSTR serviceName;        // ACMDService / APWSHService(完全独立)
+    PCWSTR serviceDisplayName;
+    PCWSTR serviceDescription;
+    PCWSTR pipeName;           // 各自独立的命名管道
+    PCWSTR shortcutName;       // Acmd.lnk / Apwsh.lnk
+    ShellKind defaultShell;
+};
+
+inline const FlavorInfo& GetFlavorInfo(AppFlavor flavor) {
+    static const FlavorInfo kCmdFlavor = {
+        L"acmd.exe",
+        L"ACMD",
+        L"ACMD",
+        L"ACMDService",
+        L"ACMD (Admit Command) Service",
+        L"ACMD 后台服务:为普通用户提供免 UAC 弹窗秒级启动管理员 CMD 终端的提权支持。",
+        L"\\\\.\\pipe\\ACMD_Elevation_Pipe",
+        L"Acmd.lnk",
+        ShellKind::kCmd,
+    };
+
+    static const FlavorInfo kPwshFlavor = {
+        L"apwsh.exe",
+        L"APWSH",
+        L"APWSH",
+        L"APWSHService",
+        L"APWSH (Admin PowerShell) Service",
+        L"APWSH 后台服务:为普通用户提供免 UAC 弹窗秒级启动管理员 PowerShell 的提权支持。",
+        L"\\\\.\\pipe\\APWSH_Elevation_Pipe",
+        L"Apwsh.lnk",
+        ShellKind::kPowerShell,
+    };
+
+    return (flavor == AppFlavor::kPowerShell) ? kPwshFlavor : kCmdFlavor;
+}
+
+// 根据当前模块文件名检测形态:apwsh.exe → PowerShell 形态,其余一律按 acmd(CMD)处理
+inline AppFlavor DetectFlavorFromModule() {
+    WCHAR path[MAX_PATH] = {0};
+    if (GetModuleFileNameW(nullptr, path, MAX_PATH) > 0) {
+        PCWSTR name = PathFindFileNameW(path);
+        if (_wcsicmp(name, L"apwsh.exe") == 0) {
+            return AppFlavor::kPowerShell;
+        }
+    }
+    return AppFlavor::kCmd;
+}
+
+} // namespace ACMD

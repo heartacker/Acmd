@@ -131,6 +131,7 @@
     </ResourceCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClInclude Include="src\flavor.h" />
     <ClInclude Include="src\ipc_protocol.h" />
     <ClInclude Include="src\terminal_detector.h" />
     <ClInclude Include="src\service.h" />

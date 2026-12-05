@@ -4,9 +4,9 @@
 #include <userenv.h>
 #include <sddl.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <thread>
 #include <vector>
-#include <iostream>
 #include <filesystem>
 
 #pragma comment(lib, "wtsapi32.lib")
@@ -16,42 +16,48 @@
 
 namespace ACMD {
 
-std::wstring Service::GetDefaultInstallDir() {
+// ---------------------------------------------------------------------------
+// 安装目录与快捷方式
+// ---------------------------------------------------------------------------
+
+std::wstring Service::GetDefaultInstallDir(AppFlavor flavor) {
+    const FlavorInfo& fl = GetFlavorInfo(flavor);
     WCHAR progFiles[MAX_PATH] = {0};
     if (SHGetFolderPathW(nullptr, CSIDL_PROGRAM_FILES, nullptr, SHGFP_TYPE_CURRENT, progFiles) == S_OK) {
-        return std::wstring(progFiles) + L"\\ACMD";
+        return std::wstring(progFiles) + L"\\" + fl.installDirName;
     }
-    return L"C:\\Program Files\\ACMD";
+    return std::wstring(L"C:\\Program Files\\") + fl.installDirName;
 }
 
-std::wstring Service::GetDefaultInstallExePath() {
-    return GetDefaultInstallDir() + L"\\acmd.exe";
+std::wstring Service::GetDefaultInstallExePath(AppFlavor flavor) {
+    return GetDefaultInstallDir(flavor) + L"\\" + GetFlavorInfo(flavor).exeName;
 }
 
 // 在桌面创建快捷方式
-static void CreateAcmdDesktopShortcut(const std::wstring& exePath) {
+static void CreateDesktopShortcut(const FlavorInfo& fl, const std::wstring& exePath) {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     bool coInit = SUCCEEDED(hr);
 
     IShellLinkW* psl = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (LPVOID*)&psl))) {
+        std::wstring desc = std::wstring(fl.productName) + L" - 免 UAC 秒开管理员终端";
         psl->SetPath(exePath.c_str());
-        psl->SetDescription(L"ACMD - 免 UAC 秒开管理员终端");
+        psl->SetDescription(desc.c_str());
         psl->SetIconLocation(exePath.c_str(), 0);
 
         IPersistFile* ppf = nullptr;
         if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, (LPVOID*)&ppf))) {
-            // 1. 尝试公共桌面
+            // 1. 公共桌面
             WCHAR commonDesktop[MAX_PATH] = {0};
             if (SHGetFolderPathW(nullptr, CSIDL_COMMON_DESKTOPDIRECTORY, nullptr, SHGFP_TYPE_CURRENT, commonDesktop) == S_OK) {
-                std::wstring linkPath = std::wstring(commonDesktop) + L"\\Acmd.lnk";
+                std::wstring linkPath = std::wstring(commonDesktop) + L"\\" + fl.shortcutName;
                 ppf->Save(linkPath.c_str(), TRUE);
             }
 
-            // 2. 尝试用户桌面
+            // 2. 用户桌面
             WCHAR userDesktop[MAX_PATH] = {0};
             if (SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, SHGFP_TYPE_CURRENT, userDesktop) == S_OK) {
-                std::wstring linkPath = std::wstring(userDesktop) + L"\\Acmd.lnk";
+                std::wstring linkPath = std::wstring(userDesktop) + L"\\" + fl.shortcutName;
                 ppf->Save(linkPath.c_str(), TRUE);
             }
 
@@ -64,6 +70,10 @@ static void CreateAcmdDesktopShortcut(const std::wstring& exePath) {
         CoUninitialize();
     }
 }
+
+// ---------------------------------------------------------------------------
+// 版本信息
+// ---------------------------------------------------------------------------
 
 ULONGLONG Service::GetFileVersion(const std::wstring& filePath) {
     DWORD dwHandle = 0;
@@ -92,7 +102,6 @@ std::wstring Service::GetFileVersionString(const std::wstring& filePath) {
     if (dwSize != 0) {
         std::vector<BYTE> data(dwSize);
         if (GetFileVersionInfoW(filePath.c_str(), dwHandle, dwSize, data.data())) {
-            // 尝试读取 StringFileInfo 的 FileVersion
             LPWSTR lpszVersion = nullptr;
             UINT uLen = 0;
             if (VerQueryValueW(data.data(), L"\\StringFileInfo\\040904b0\\FileVersion", (LPVOID*)&lpszVersion, &uLen) && lpszVersion && uLen > 0) {
@@ -100,7 +109,6 @@ std::wstring Service::GetFileVersionString(const std::wstring& filePath) {
             }
         }
     }
-    // 回退到数字格式化
     return FormatVersion(GetFileVersion(filePath));
 }
 
@@ -116,13 +124,18 @@ std::wstring Service::FormatVersion(ULONGLONG version) {
            std::to_wstring(build) + L"." + std::to_wstring(rev);
 }
 
-bool Service::IsInstalled() {
+// ---------------------------------------------------------------------------
+// 服务状态查询与控制
+// ---------------------------------------------------------------------------
+
+bool Service::IsInstalled(AppFlavor flavor) {
+    const FlavorInfo& fl = GetFlavorInfo(flavor);
     SC_HANDLE scManager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scManager) {
         return false;
     }
 
-    SC_HANDLE service = OpenServiceW(scManager, kServiceName, SERVICE_QUERY_CONFIG);
+    SC_HANDLE service = OpenServiceW(scManager, fl.serviceName, SERVICE_QUERY_CONFIG);
     bool installed = (service != nullptr);
     if (service) {
         CloseServiceHandle(service);
@@ -131,216 +144,14 @@ bool Service::IsInstalled() {
     return installed;
 }
 
-bool Service::Install() {
-    WCHAR currentModulePath[MAX_PATH] = {0};
-    GetModuleFileNameW(nullptr, currentModulePath, MAX_PATH);
-    std::wstring currentExe = currentModulePath;
-    ULONGLONG currentVer = GetFileVersion(currentExe);
-    std::wstring currentVerStr = GetFileVersionString(currentExe);
-
-    std::wstring targetDir = GetDefaultInstallDir();
-    std::wstring targetExe = GetDefaultInstallExePath();
-
-    SC_HANDLE scManager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
-    if (!scManager) {
-        return false;
-    }
-
-    SC_HANDLE service = OpenServiceW(scManager, kServiceName, SERVICE_ALL_ACCESS);
-
-    if (service) {
-        // 1. 服务已存在：查询当前已安装服务指向的 EXE 路径和版本
-        DWORD bytesNeeded = 0;
-        QueryServiceConfigW(service, nullptr, 0, &bytesNeeded);
-        std::vector<BYTE> configBuf(bytesNeeded);
-        LPQUERY_SERVICE_CONFIGW pConfig = (LPQUERY_SERVICE_CONFIGW)configBuf.data();
-
-        std::wstring existingExePath = targetExe;
-        if (QueryServiceConfigW(service, pConfig, bytesNeeded, &bytesNeeded) && pConfig->lpBinaryPathName) {
-            std::wstring rawBin = pConfig->lpBinaryPathName;
-            // 去除引号和 -service 参数
-            size_t firstQuote = rawBin.find(L"\"");
-            if (firstQuote != std::wstring::npos) {
-                size_t secondQuote = rawBin.find(L"\"", firstQuote + 1);
-                if (secondQuote != std::wstring::npos) {
-                    existingExePath = rawBin.substr(firstQuote + 1, secondQuote - firstQuote - 1);
-                }
-            } else {
-                size_t space = rawBin.find(L" ");
-                if (space != std::wstring::npos) {
-                    existingExePath = rawBin.substr(0, space);
-                } else {
-                    existingExePath = rawBin;
-                }
-            }
-        }
-
-        ULONGLONG installedVer = GetFileVersion(existingExePath);
-        std::wstring installedVerStr = GetFileVersionString(existingExePath);
-
-        // 如果当前要安装的版本比已安装的版本低 -> 拒绝降级安装！
-        if (currentVer != 0 && installedVer != 0 && currentVer < installedVer) {
-            CloseServiceHandle(service);
-            CloseServiceHandle(scManager);
-
-            std::wstring msg = L"系统中已安装了更高版本的 ACMD 服务 (" + installedVerStr + L")。\n"
-                               L"当前运行版本 (" + currentVerStr + L") 较旧，已拒绝降级回退到旧版本！";
-            MessageBoxW(nullptr, msg.c_str(), L"ACMD 安装已被拒绝", MB_ICONWARNING | MB_OK);
-            return false;
-        }
-
-        // 版本相同或更高 -> 执行平滑更新
-        Stop();
-        Sleep(500);
-
-        // 若当前 exe 路径与目标路径不一致，将新版本文件覆盖拷贝到目标目录
-        if (_wcsicmp(currentExe.c_str(), existingExePath.c_str()) != 0) {
-            std::filesystem::create_directories(std::filesystem::path(existingExePath).parent_path());
-            CopyFileW(currentExe.c_str(), existingExePath.c_str(), FALSE);
-        }
-
-        std::wstring binPath = L"\"" + existingExePath + L"\" -service";
-        ChangeServiceConfigW(
-            service,
-            SERVICE_WIN32_OWN_PROCESS,
-            SERVICE_AUTO_START,
-            SERVICE_ERROR_NORMAL,
-            binPath.c_str(),
-            nullptr,
-            nullptr,
-            nullptr,
-            nullptr,
-            nullptr,
-            kServiceDisplayName
-        );
-
-        SERVICE_DESCRIPTIONW desc;
-        desc.lpDescription = const_cast<LPWSTR>(kServiceDescription);
-        ChangeServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, &desc);
-
-        SC_ACTION actions[3] = {
-            { SC_ACTION_RESTART, 5000 },
-            { SC_ACTION_RESTART, 5000 },
-            { SC_ACTION_RESTART, 5000 }
-        };
-        SERVICE_FAILURE_ACTIONSW fa = {0};
-        fa.dwResetPeriod = 86400;
-        fa.cActions = 3;
-        fa.lpsaActions = actions;
-        ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, &fa);
-
-        CloseServiceHandle(service);
-        CloseServiceHandle(scManager);
-
-        Start();
-        CreateAcmdDesktopShortcut(existingExePath);
-        std::wstring msg = L"ACMD 服务已成功更新并启动！\n当前版本: " + currentVerStr;
-        MessageBoxW(nullptr, msg.c_str(), L"ACMD 服务更新成功", MB_ICONINFORMATION | MB_OK);
-        return true;
-    }
-
-    // 2. 没有安装服务的情况：默认安装至 C:\Program Files\ACMD 并启动服务
-    std::filesystem::create_directories(targetDir);
-
-    // 复制自身到 C:\Program Files\ACMD\acmd.exe
-    if (_wcsicmp(currentExe.c_str(), targetExe.c_str()) != 0) {
-        CopyFileW(currentExe.c_str(), targetExe.c_str(), FALSE);
-    }
-
-    // 将 C:\Program Files\ACMD 添加至系统 PATH 环境变量
-    HKEY hEnvKey = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", 0, KEY_READ | KEY_WRITE, &hEnvKey) == ERROR_SUCCESS) {
-        WCHAR pathBuf[32768] = {0};
-        DWORD pathSize = sizeof(pathBuf);
-        if (RegQueryValueExW(hEnvKey, L"Path", nullptr, nullptr, (LPBYTE)pathBuf, &pathSize) == ERROR_SUCCESS) {
-            std::wstring fullPath = pathBuf;
-            if (fullPath.find(targetDir) == std::wstring::npos) {
-                if (!fullPath.empty() && fullPath.back() != L';') {
-                    fullPath += L";";
-                }
-                fullPath += targetDir;
-                RegSetValueExW(hEnvKey, L"Path", 0, REG_EXPAND_SZ, (const BYTE*)fullPath.c_str(), (DWORD)((fullPath.length() + 1) * sizeof(wchar_t)));
-                SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment", SMTO_ABORTIFHUNG, 2000, nullptr);
-            }
-        }
-        RegCloseKey(hEnvKey);
-    }
-
-    std::wstring binPath = L"\"" + targetExe + L"\" -service";
-
-    service = CreateServiceW(
-        scManager,
-        kServiceName,
-        kServiceDisplayName,
-        SERVICE_ALL_ACCESS,
-        SERVICE_WIN32_OWN_PROCESS,
-        SERVICE_AUTO_START,
-        SERVICE_ERROR_NORMAL,
-        binPath.c_str(),
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr, // LocalSystem
-        nullptr
-    );
-
-    if (!service) {
-        CloseServiceHandle(scManager);
-        return false;
-    }
-
-    SERVICE_DESCRIPTIONW desc;
-    desc.lpDescription = const_cast<LPWSTR>(kServiceDescription);
-    ChangeServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, &desc);
-
-    SC_ACTION actions[3] = {
-        { SC_ACTION_RESTART, 5000 },
-        { SC_ACTION_RESTART, 5000 },
-        { SC_ACTION_RESTART, 5000 }
-    };
-    SERVICE_FAILURE_ACTIONSW fa = {0};
-    fa.dwResetPeriod = 86400;
-    fa.cActions = 3;
-    fa.lpsaActions = actions;
-    ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, &fa);
-
-    CloseServiceHandle(service);
-    CloseServiceHandle(scManager);
-
-    Start();
-    CreateAcmdDesktopShortcut(targetExe);
-    std::wstring msg = L"ACMD 服务已成功安装至 " + targetDir + L" 并已启动！\n现在直接在任意终端运行 acmd 或双击桌面 Acmd 图标即可秒开管理员终端。";
-    MessageBoxW(nullptr, msg.c_str(), L"ACMD 安装成功", MB_ICONINFORMATION | MB_OK);
-    return true;
-}
-
-bool Service::Uninstall() {
-    Stop();
-
-    SC_HANDLE scManager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
-    if (!scManager) {
-        return false;
-    }
-
-    SC_HANDLE service = OpenServiceW(scManager, kServiceName, DELETE);
-    if (!service) {
-        CloseServiceHandle(scManager);
-        return false;
-    }
-
-    BOOL success = DeleteService(service);
-    CloseServiceHandle(service);
-    CloseServiceHandle(scManager);
-    return success != FALSE;
-}
-
-bool Service::Start() {
+bool Service::Start(AppFlavor flavor) {
+    const FlavorInfo& fl = GetFlavorInfo(flavor);
     SC_HANDLE scManager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scManager) {
         return false;
     }
 
-    SC_HANDLE service = OpenServiceW(scManager, kServiceName, SERVICE_START | SERVICE_QUERY_STATUS);
+    SC_HANDLE service = OpenServiceW(scManager, fl.serviceName, SERVICE_START | SERVICE_QUERY_STATUS);
     if (!service) {
         CloseServiceHandle(scManager);
         return false;
@@ -362,13 +173,14 @@ bool Service::Start() {
     return success != FALSE;
 }
 
-bool Service::Stop() {
+bool Service::Stop(AppFlavor flavor) {
+    const FlavorInfo& fl = GetFlavorInfo(flavor);
     SC_HANDLE scManager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scManager) {
         return false;
     }
 
-    SC_HANDLE service = OpenServiceW(scManager, kServiceName, SERVICE_STOP | SERVICE_QUERY_STATUS);
+    SC_HANDLE service = OpenServiceW(scManager, fl.serviceName, SERVICE_STOP | SERVICE_QUERY_STATUS);
     if (!service) {
         CloseServiceHandle(scManager);
         return false;
@@ -394,13 +206,14 @@ bool Service::Stop() {
     return true;
 }
 
-bool Service::IsRunning() {
+bool Service::IsRunning(AppFlavor flavor) {
+    const FlavorInfo& fl = GetFlavorInfo(flavor);
     SC_HANDLE scManager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scManager) {
         return false;
     }
 
-    SC_HANDLE service = OpenServiceW(scManager, kServiceName, SERVICE_QUERY_STATUS);
+    SC_HANDLE service = OpenServiceW(scManager, fl.serviceName, SERVICE_QUERY_STATUS);
     if (!service) {
         CloseServiceHandle(scManager);
         return false;
@@ -418,8 +231,257 @@ bool Service::IsRunning() {
     return running;
 }
 
-void Service::RunService() {
-    WCHAR serviceName[] = L"";
+// ---------------------------------------------------------------------------
+// 系统环境变量 PATH(按 ';' 拆分逐项精确比较,避免子串误判)
+// ---------------------------------------------------------------------------
+
+static bool IsPathEntryPresent(const std::wstring& pathValue, std::wstring dir) {
+    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L' ')) {
+        dir.pop_back();
+    }
+    if (dir.empty()) {
+        return false;
+    }
+
+    size_t start = 0;
+    while (start <= pathValue.size()) {
+        size_t end = pathValue.find(L';', start);
+        if (end == std::wstring::npos) {
+            end = pathValue.size();
+        }
+        std::wstring entry = pathValue.substr(start, end - start);
+        while (!entry.empty() && (entry.back() == L'\\' || entry.back() == L' ')) {
+            entry.pop_back();
+        }
+        if (!_wcsicmp(entry.c_str(), dir.c_str())) {
+            return true;
+        }
+        start = end + 1;
+    }
+    return false;
+}
+
+static void AddDirToSystemPathIfMissing(const std::wstring& dir) {
+    HKEY hEnvKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+                      0, KEY_READ | KEY_WRITE, &hEnvKey) != ERROR_SUCCESS) {
+        return;
+    }
+
+    WCHAR pathBuf[32768] = {0};
+    DWORD pathSize = sizeof(pathBuf);
+    if (RegQueryValueExW(hEnvKey, L"Path", nullptr, nullptr, (LPBYTE)pathBuf, &pathSize) == ERROR_SUCCESS) {
+        std::wstring fullPath = pathBuf;
+        if (!IsPathEntryPresent(fullPath, dir)) {
+            if (!fullPath.empty() && fullPath.back() != L';') {
+                fullPath += L";";
+            }
+            fullPath += dir;
+            RegSetValueExW(hEnvKey, L"Path", 0, REG_EXPAND_SZ,
+                           (const BYTE*)fullPath.c_str(), (DWORD)((fullPath.length() + 1) * sizeof(wchar_t)));
+            SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment",
+                                SMTO_ABORTIFHUNG, 2000, nullptr);
+        }
+    }
+
+    RegCloseKey(hEnvKey);
+}
+
+// ---------------------------------------------------------------------------
+// 服务元数据(描述 + 失败自动重启)
+// ---------------------------------------------------------------------------
+
+static void ApplyServiceMetadata(SC_HANDLE service, const FlavorInfo& fl) {
+    SERVICE_DESCRIPTIONW desc;
+    desc.lpDescription = const_cast<LPWSTR>(fl.serviceDescription);
+    ChangeServiceConfig2W(service, SERVICE_CONFIG_DESCRIPTION, &desc);
+
+    SC_ACTION actions[3] = {
+        { SC_ACTION_RESTART, 5000 },
+        { SC_ACTION_RESTART, 5000 },
+        { SC_ACTION_RESTART, 5000 }
+    };
+    SERVICE_FAILURE_ACTIONSW fa = {0};
+    fa.dwResetPeriod = 86400;
+    fa.cActions = 3;
+    fa.lpsaActions = actions;
+    ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, &fa);
+}
+
+// ---------------------------------------------------------------------------
+// 安装 / 卸载
+// ---------------------------------------------------------------------------
+
+bool Service::Install(AppFlavor flavor) {
+    const FlavorInfo& fl = GetFlavorInfo(flavor);
+
+    WCHAR currentModulePath[MAX_PATH] = {0};
+    GetModuleFileNameW(nullptr, currentModulePath, MAX_PATH);
+    std::wstring currentExe = currentModulePath;
+    ULONGLONG currentVer = GetFileVersion(currentExe);
+    std::wstring currentVerStr = GetFileVersionString(currentExe);
+
+    // 规范安装路径:各形态独立目录,且固定在 Program Files 下(不可被普通用户写入)
+    std::wstring targetDir = GetDefaultInstallDir(flavor);
+    std::wstring targetExe = GetDefaultInstallExePath(flavor);
+
+    SC_HANDLE scManager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
+    if (!scManager) {
+        return false;
+    }
+
+    SC_HANDLE service = OpenServiceW(scManager, fl.serviceName, SERVICE_ALL_ACCESS);
+
+    if (service) {
+        // 1. 服务已存在:读取现有 binPath 仅用于版本比较(只读,绝不向其写入)
+        std::wstring existingExePath = targetExe;
+        DWORD bytesNeeded = 0;
+        QueryServiceConfigW(service, nullptr, 0, &bytesNeeded);
+        if (bytesNeeded > 0) {
+            std::vector<BYTE> configBuf(bytesNeeded);
+            LPQUERY_SERVICE_CONFIGW pConfig = (LPQUERY_SERVICE_CONFIGW)configBuf.data();
+            if (QueryServiceConfigW(service, pConfig, bytesNeeded, &bytesNeeded) && pConfig->lpBinaryPathName) {
+                std::wstring rawBin = pConfig->lpBinaryPathName;
+                size_t firstQuote = rawBin.find(L'"');
+                if (firstQuote != std::wstring::npos) {
+                    size_t secondQuote = rawBin.find(L'"', firstQuote + 1);
+                    if (secondQuote != std::wstring::npos) {
+                        existingExePath = rawBin.substr(firstQuote + 1, secondQuote - firstQuote - 1);
+                    }
+                } else {
+                    size_t space = rawBin.find(L' ');
+                    existingExePath = (space != std::wstring::npos) ? rawBin.substr(0, space) : rawBin;
+                }
+            }
+        }
+
+        ULONGLONG installedVer = GetFileVersion(existingExePath);
+
+        // 2. 拒绝降级安装
+        if (currentVer != 0 && installedVer != 0 && currentVer < installedVer) {
+            std::wstring installedVerStr = GetFileVersionString(existingExePath);
+            CloseServiceHandle(service);
+            CloseServiceHandle(scManager);
+
+            std::wstring msg = L"系统中已安装了更高版本的 " + std::wstring(fl.productName) + L" 服务 (" +
+                               installedVerStr + L")。\n当前运行版本 (" + currentVerStr + L") 较旧,已拒绝降级!";
+            MessageBoxW(nullptr, msg.c_str(), L"ACMD 安装已被拒绝", MB_ICONWARNING | MB_OK);
+            return false;
+        }
+
+        // 3. 平滑更新:停止服务 → 部署到规范路径 → 重新指向并启动
+        Stop(flavor);
+        Sleep(500);
+
+        std::filesystem::create_directories(targetDir);
+        if (_wcsicmp(currentExe.c_str(), targetExe.c_str()) != 0) {
+            CopyFileW(currentExe.c_str(), targetExe.c_str(), FALSE);
+        }
+
+        std::wstring binPath = L"\"" + targetExe + L"\" -service";
+        ChangeServiceConfigW(
+            service,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_AUTO_START,
+            SERVICE_ERROR_NORMAL,
+            binPath.c_str(),
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            fl.serviceDisplayName
+        );
+
+        ApplyServiceMetadata(service, fl);
+
+        CloseServiceHandle(service);
+        CloseServiceHandle(scManager);
+
+        Start(flavor);
+        CreateDesktopShortcut(fl, targetExe);
+        std::wstring msg = L"" + std::wstring(fl.productName) + L" 服务已成功更新并启动!\n当前版本: " + currentVerStr;
+        MessageBoxW(nullptr, msg.c_str(), L"ACMD 服务更新成功", MB_ICONINFORMATION | MB_OK);
+        return true;
+    }
+
+    // 4. 全新安装:部署到规范目录,注册本形态独立服务
+    std::filesystem::create_directories(targetDir);
+    if (_wcsicmp(currentExe.c_str(), targetExe.c_str()) != 0) {
+        CopyFileW(currentExe.c_str(), targetExe.c_str(), FALSE);
+    }
+
+    AddDirToSystemPathIfMissing(targetDir);
+
+    std::wstring binPath = L"\"" + targetExe + L"\" -service";
+
+    service = CreateServiceW(
+        scManager,
+        fl.serviceName,
+        fl.serviceDisplayName,
+        SERVICE_ALL_ACCESS,
+        SERVICE_WIN32_OWN_PROCESS,
+        SERVICE_AUTO_START,
+        SERVICE_ERROR_NORMAL,
+        binPath.c_str(),
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr, // LocalSystem
+        nullptr
+    );
+
+    if (!service) {
+        CloseServiceHandle(scManager);
+        return false;
+    }
+
+    ApplyServiceMetadata(service, fl);
+
+    CloseServiceHandle(service);
+    CloseServiceHandle(scManager);
+
+    Start(flavor);
+    CreateDesktopShortcut(fl, targetExe);
+    std::wstring msg = L"" + std::wstring(fl.productName) + L" 服务已成功安装至 " + targetDir + L" 并已启动!\n" +
+                       L"现在直接在任意终端运行 " + std::wstring(fl.exeName) + L" 或双击桌面 " +
+                       std::wstring(fl.shortcutName) + L" 图标即可秒开管理员终端。";
+    MessageBoxW(nullptr, msg.c_str(), L"ACMD 安装成功", MB_ICONINFORMATION | MB_OK);
+    return true;
+}
+
+bool Service::Uninstall(AppFlavor flavor) {
+    const FlavorInfo& fl = GetFlavorInfo(flavor);
+    Stop(flavor);
+
+    SC_HANDLE scManager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
+    if (!scManager) {
+        return false;
+    }
+
+    SC_HANDLE service = OpenServiceW(scManager, fl.serviceName, DELETE);
+    if (!service) {
+        CloseServiceHandle(scManager);
+        return false;
+    }
+
+    BOOL success = DeleteService(service);
+    CloseServiceHandle(service);
+    CloseServiceHandle(scManager);
+    return success != FALSE;
+}
+
+// ---------------------------------------------------------------------------
+// 服务主体
+// ---------------------------------------------------------------------------
+
+void Service::RunService(AppFlavor flavor) {
+    g_flavor = flavor;
+    const FlavorInfo& fl = GetFlavorInfo(flavor);
+
+    WCHAR serviceName[64] = {0};
+    wcsncpy_s(serviceName, fl.serviceName, _TRUNCATE);
+
     SERVICE_TABLE_ENTRYW dispatchTable[] = {
         { serviceName, (LPSERVICE_MAIN_FUNCTIONW)SvcMain },
         { nullptr, nullptr }
@@ -429,7 +491,10 @@ void Service::RunService() {
 }
 
 VOID WINAPI Service::SvcMain(DWORD dwArgc, LPWSTR* lpszArgv) {
-    g_svcStatusHandle = RegisterServiceCtrlHandlerW(kServiceName, SvcCtrlHandler);
+    (void)dwArgc;
+    (void)lpszArgv;
+
+    g_svcStatusHandle = RegisterServiceCtrlHandlerW(GetFlavorInfo(g_flavor).serviceName, SvcCtrlHandler);
     if (!g_svcStatusHandle) {
         return;
     }
@@ -463,10 +528,24 @@ VOID WINAPI Service::SvcCtrlHandler(DWORD dwCtrl) {
             }
             break;
 
-        case kControlLaunch:
-            // 通过标准控制码秒开
-            LaunchElevatedProcessOnSession(TerminalPreference::kAuto, ExecMode::kInteractive, L"", L"");
+        case kControlLaunch: {
+            // 通过标准控制码秒开。SCM 回调线程不可阻塞,
+            // 进程创建投递到独立工作线程执行。
+            std::thread([] {
+                DWORD sessionId = 0;
+                HANDLE hUserToken = nullptr;
+                DWORD err = 0;
+                if (ResolveActiveSessionUserToken(&sessionId, &hUserToken, &err)) {
+                    std::wstring terminalName;
+                    LaunchElevatedWithToken(
+                        hUserToken, sessionId, L"",
+                        TerminalHost::kAuto, ExecMode::kInteractive,
+                        L"", L"", &terminalName, nullptr);
+                    CloseHandle(hUserToken);
+                }
+            }).detach();
             break;
+        }
 
         case SERVICE_CONTROL_INTERROGATE:
             break;
@@ -498,11 +577,32 @@ void Service::SetSvcStatus(DWORD dwCurrentState, DWORD dwWin32ExitCode, DWORD dw
     SetServiceStatus(g_svcStatusHandle, &g_svcStatus);
 }
 
+void Service::SvcRun() {
+    std::thread pipeThread(PipeServerLoop);
+
+    // 等待服务停止事件
+    WaitForSingleObject(g_svcStopEvent, INFINITE);
+
+    g_pipeRunning = false;
+
+    // 管道线程在 ConnectNamedPipe 与同步传输中同时监听停止事件,会自行退出
+    if (pipeThread.joinable()) {
+        pipeThread.join();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 命名管道服务端(带调用者身份校验)
+// ---------------------------------------------------------------------------
+
 void Service::PipeServerLoop() {
-    // 创建允许低权限/普通用户连接的 SDDL 安全描述符
+    const FlavorInfo& fl = GetFlavorInfo(g_flavor);
+
+    // 收紧的管道安全描述符:Authenticated Users 读写,SYSTEM/管理员完全控制。
+    // (真正的调用者身份校验在 HandlePipeConnection 中逐连接进行)
     PSECURITY_DESCRIPTOR pSD = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:(A;;GRGW;;;WD)(A;;GRGW;;;AU)S:(ML;;NW;;;LW)",
+            L"D:(A;;GRGW;;;AU)(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;LW)",
             SDDL_REVISION_1,
             &pSD,
             nullptr)) {
@@ -515,7 +615,7 @@ void Service::PipeServerLoop() {
 
     while (g_pipeRunning) {
         HANDLE hPipe = CreateNamedPipeW(
-            kPipeName,
+            fl.pipeName,
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
             PIPE_UNLIMITED_INSTANCES,
@@ -530,60 +630,40 @@ void Service::PipeServerLoop() {
             continue;
         }
 
-        OVERLAPPED ol = {0};
-        ol.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE hConnectEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        OVERLAPPED connectOl = {0};
+        connectOl.hEvent = hConnectEvent;
 
-        BOOL connected = ConnectNamedPipe(hPipe, &ol);
+        BOOL connected = ConnectNamedPipe(hPipe, &connectOl);
         if (!connected) {
             DWORD err = GetLastError();
             if (err == ERROR_IO_PENDING) {
-                HANDLE waitEvents[] = { ol.hEvent, g_svcStopEvent };
-                DWORD waitRes = WaitForMultipleObjects(2, waitEvents, FALSE, INFINITE);
-                if (waitRes == WAIT_OBJECT_0) {
-                    connected = TRUE;
-                } else {
-                    // 收到停止信号
-                    CloseHandle(ol.hEvent);
+                HANDLE waitHandles[2] = { hConnectEvent, g_svcStopEvent };
+                DWORD waitRes = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
+                if (waitRes != WAIT_OBJECT_0) {
+                    // 收到停止信号:取消挂起的连接等待后退出
+                    CancelIoEx(hPipe, nullptr);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(hPipe, &connectOl, &dummy, TRUE);
+                    CloseHandle(hConnectEvent);
                     CloseHandle(hPipe);
                     break;
                 }
+                connected = TRUE;
             } else if (err == ERROR_PIPE_CONNECTED) {
                 connected = TRUE;
+            } else {
+                CloseHandle(hConnectEvent);
+                CloseHandle(hPipe);
+                continue;
             }
         }
 
         if (connected) {
-            LaunchRequest req = {0};
-            DWORD bytesRead = 0;
-            if (ReadFile(hPipe, &req, sizeof(req), &bytesRead, nullptr) && bytesRead == sizeof(req)) {
-                LaunchResponse resp = {0};
-                resp.structSize = sizeof(resp);
-
-                std::wstring customCmd = req.customCommand;
-                std::wstring workDir = req.workingDirectory;
-                std::wstring launchedTerm;
-                DWORD errCode = 0;
-
-                resp.success = LaunchElevatedProcessOnSession(
-                    req.preference,
-                    req.execMode,
-                    customCmd,
-                    workDir,
-                    &launchedTerm,
-                    &errCode
-                );
-                resp.errorCode = errCode;
-                wcsncpy_s(resp.launchedTerminal, launchedTerm.c_str(), _TRUNCATE);
-
-                DWORD bytesWritten = 0;
-                WriteFile(hPipe, &resp, sizeof(resp), &bytesWritten, nullptr);
-                FlushFileBuffers(hPipe);
-            }
-
-            DisconnectNamedPipe(hPipe);
+            HandlePipeConnection(hPipe);
         }
 
-        CloseHandle(ol.hEvent);
+        CloseHandle(hConnectEvent);
         CloseHandle(hPipe);
     }
 
@@ -592,33 +672,129 @@ void Service::PipeServerLoop() {
     }
 }
 
-void Service::SvcRun() {
-    std::thread pipeThread(PipeServerLoop);
-
-    // 等待服务停止事件
-    WaitForSingleObject(g_svcStopEvent, INFINITE);
-
-    g_pipeRunning = false;
-
-    // 唤醒管道并回收线程
-    HANDLE hDummy = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (hDummy != INVALID_HANDLE_VALUE) {
-        CloseHandle(hDummy);
+void Service::HandlePipeConnection(HANDLE hPipe) {
+    LaunchRequest req = {0};
+    DWORD bytesRead = 0;
+    if (!PipeSyncTransfer(hPipe, true, &req, sizeof(req), 10000, &bytesRead) || bytesRead != sizeof(req)) {
+        // 尺寸不符(旧版客户端或恶意探测):直接断开,不回应
+        DisconnectNamedPipe(hPipe);
+        return;
     }
 
-    if (pipeThread.joinable()) {
-        pipeThread.join();
+    // 1. 解析目标桌面会话与其用户 Token
+    DWORD sessionId = 0;
+    HANDLE hUserToken = nullptr;
+    DWORD resolveError = 0;
+    if (!ResolveActiveSessionUserToken(&sessionId, &hUserToken, &resolveError)) {
+        WriteErrorResponse(hPipe, resolveError ? resolveError : ERROR_NO_TOKEN);
+        return;
     }
+
+    // 2. 调用者身份校验:仅允许目标会话同一用户(或 LocalSystem)发起提权请求。
+    //    这是防止任意低权限进程借服务提权的核心防线。
+    //    未通过校验的调用者只做尽力回应后立即断开(不等待其读取,防阻塞)。
+    if (!VerifyPipeClientIdentity(hPipe, hUserToken)) {
+        CloseHandle(hUserToken);
+        WriteErrorResponse(hPipe, ERROR_ACCESS_DENIED);
+        return;
+    }
+
+    LaunchResponse resp = {0};
+    resp.structSize = sizeof(resp);
+
+    // 3. 协议强校验:结构大小或版本不匹配一律拒绝执行
+    if (req.structSize != sizeof(LaunchRequest) || req.protocolVersion != kProtocolVersion) {
+        resp.success = FALSE;
+        resp.errorCode = ERROR_INVALID_PARAMETER;
+    } else {
+        // 4. 执行提权启动
+        std::wstring customCmd = req.customCommand;
+        std::wstring workDir = req.workingDirectory;
+        std::wstring shellPath = req.shellPath;
+        std::wstring launchedTerm;
+        DWORD errCode = 0;
+
+        resp.success = LaunchElevatedWithToken(
+            hUserToken,
+            sessionId,
+            shellPath,
+            req.terminalHost,
+            req.execMode,
+            customCmd,
+            workDir,
+            &launchedTerm,
+            &errCode
+        );
+        resp.errorCode = errCode;
+        wcsncpy_s(resp.launchedTerminal, launchedTerm.c_str(), _TRUNCATE);
+    }
+
+    CloseHandle(hUserToken);
+
+    // 5. 回应已验证的调用者。
+    //    命名管道规范:断开前必须 FlushFileBuffers,否则客户端尚未读走的
+    //    缓冲数据会被 DisconnectNamedPipe 丢弃(本调用者已验证为同一用户)。
+    DWORD bytesWritten = 0;
+    if (PipeSyncTransfer(hPipe, false, &resp, sizeof(resp), 5000, &bytesWritten)) {
+        FlushFileBuffers(hPipe);
+    }
+    DisconnectNamedPipe(hPipe);
 }
 
-bool Service::LaunchElevatedProcessOnSession(
-    TerminalPreference preference,
-    ExecMode execMode,
-    const std::wstring& customCommand,
-    const std::wstring& workingDirectory,
-    std::wstring* outLaunchedTerminal,
-    DWORD* outErrorCode
-) {
+// 未验证调用者的错误回应:尽力写出后立即断开,绝不等待其读取
+void Service::WriteErrorResponse(HANDLE hPipe, DWORD errorCode) {
+    LaunchResponse resp = {0};
+    resp.structSize = sizeof(resp);
+    resp.success = FALSE;
+    resp.errorCode = errorCode;
+    DWORD bytesWritten = 0;
+    PipeSyncTransfer(hPipe, false, &resp, sizeof(resp), 2000, &bytesWritten);
+    DisconnectNamedPipe(hPipe);
+}
+
+bool Service::PipeSyncTransfer(HANDLE hPipe, bool isRead, void* buffer, DWORD size, DWORD timeoutMs, DWORD* transferred) {
+    HANDLE hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hEvent) {
+        return false;
+    }
+
+    OVERLAPPED ol = {0};
+    ol.hEvent = hEvent;
+
+    // 管道以 FILE_FLAG_OVERLAPPED 创建,读写必须提供 OVERLAPPED:
+    // 用事件等待完成,并同时监听服务停止事件,保证可及时退出。
+    BOOL started = isRead ? ReadFile(hPipe, buffer, size, nullptr, &ol)
+                          : WriteFile(hPipe, buffer, size, nullptr, &ol);
+
+    bool success = false;
+    if (started || GetLastError() == ERROR_IO_PENDING) {
+        HANDLE waitHandles[2] = { hEvent, g_svcStopEvent };
+        DWORD waitRes = WaitForMultipleObjects(2, waitHandles, FALSE, timeoutMs);
+        if (waitRes == WAIT_OBJECT_0) {
+            DWORD bytes = 0;
+            if (GetOverlappedResult(hPipe, &ol, &bytes, FALSE)) {
+                success = true;
+                if (transferred) {
+                    *transferred = bytes;
+                }
+            }
+        } else {
+            // 超时或服务停止:取消挂起操作并等待其真正结束,避免句柄悬空
+            CancelIoEx(hPipe, nullptr);
+            DWORD bytes = 0;
+            GetOverlappedResult(hPipe, &ol, &bytes, TRUE);
+        }
+    }
+
+    CloseHandle(hEvent);
+    return success;
+}
+
+// ---------------------------------------------------------------------------
+// 会话 / 身份解析
+// ---------------------------------------------------------------------------
+
+bool Service::ResolveActiveSessionUserToken(DWORD* outSessionId, HANDLE* outToken, DWORD* outError) {
     // 1. 获取活跃交互式控制台会话 ID
     DWORD sessionId = WTSGetActiveConsoleSessionId();
     if (sessionId == 0xFFFFFFFF) {
@@ -636,18 +812,106 @@ bool Service::LaunchElevatedProcessOnSession(
     }
 
     if (sessionId == 0xFFFFFFFF) {
-        if (outErrorCode) *outErrorCode = ERROR_NO_TOKEN;
+        if (outError) *outError = ERROR_NO_TOKEN;
         return false;
     }
 
     // 2. 查询该会话的用户主 Token
     HANDLE hUserToken = nullptr;
     if (!WTSQueryUserToken(sessionId, &hUserToken)) {
-        if (outErrorCode) *outErrorCode = GetLastError();
+        if (outError) *outError = GetLastError();
         return false;
     }
 
-    // 3. 提取 LinkedToken (提权管理员 Token)
+    *outSessionId = sessionId;
+    *outToken = hUserToken;
+    return true;
+}
+
+bool Service::GetTokenUserSid(HANDLE hToken, PSID* outSid) {
+    DWORD needed = 0;
+    GetTokenInformation(hToken, TokenUser, nullptr, 0, &needed);
+    if (needed == 0) {
+        return false;
+    }
+
+    std::vector<BYTE> buf(needed);
+    TOKEN_USER* pUser = (TOKEN_USER*)buf.data();
+    DWORD retLen = 0;
+    if (!GetTokenInformation(hToken, TokenUser, pUser, needed, &retLen)) {
+        return false;
+    }
+
+    DWORD sidLen = GetLengthSid(pUser->User.Sid);
+    PSID sid = (PSID)LocalAlloc(LMEM_FIXED, sidLen);
+    if (!sid) {
+        return false;
+    }
+    if (!CopySid(sidLen, sid, pUser->User.Sid)) {
+        LocalFree(sid);
+        return false;
+    }
+
+    *outSid = sid;
+    return true;
+}
+
+bool Service::VerifyPipeClientIdentity(HANDLE hPipe, HANDLE hSessionUserToken) {
+    ULONG clientPid = 0;
+    if (!GetNamedPipeClientProcessId(hPipe, &clientPid) || clientPid == 0) {
+        return false;
+    }
+
+    HANDLE hClientProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)clientPid);
+    if (!hClientProc) {
+        return false; // 客户端进程已退出或无法打开:一律拒绝(失败关闭)
+    }
+
+    bool allowed = false;
+    HANDLE hClientToken = nullptr;
+    if (OpenProcessToken(hClientProc, TOKEN_QUERY, &hClientToken)) {
+        PSID clientSid = nullptr;
+        PSID sessionSid = nullptr;
+        if (GetTokenUserSid(hClientToken, &clientSid) && GetTokenUserSid(hSessionUserToken, &sessionSid)) {
+            allowed = EqualSid(clientSid, sessionSid);
+            if (!allowed) {
+                // LocalSystem 自身放行(例如其他系统组件/服务调用)
+                SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
+                PSID systemSid = (PSID)LocalAlloc(LMEM_FIXED, SECURITY_MAX_SID_SIZE);
+                if (systemSid) {
+                    DWORD sidSize = SECURITY_MAX_SID_SIZE;
+                    if (CreateWellKnownSid(WinLocalSystemSid, nullptr, systemSid, &sidSize)) {
+                        allowed = EqualSid(clientSid, systemSid);
+                    }
+                    LocalFree(systemSid);
+                }
+            }
+        }
+        if (clientSid) LocalFree(clientSid);
+        if (sessionSid) LocalFree(sessionSid);
+        CloseHandle(hClientToken);
+    }
+
+    CloseHandle(hClientProc);
+    return allowed;
+}
+
+// ---------------------------------------------------------------------------
+// 核心提权拉起
+// ---------------------------------------------------------------------------
+
+bool Service::LaunchElevatedWithToken(
+    HANDLE hUserToken,
+    DWORD sessionId,
+    const std::wstring& shellPathOverride,
+    TerminalHost terminalHost,
+    ExecMode execMode,
+    const std::wstring& customCommand,
+    const std::wstring& workingDirectory,
+    std::wstring* outLaunchedTerminal,
+    DWORD* outErrorCode
+) {
+    // 1. 提取 Linked Token(拆分提权的管理员 Token)
     TOKEN_LINKED_TOKEN linkedToken = {0};
     DWORD retLen = 0;
     HANDLE hTargetToken = nullptr;
@@ -655,39 +919,46 @@ bool Service::LaunchElevatedProcessOnSession(
     if (GetTokenInformation(hUserToken, TokenLinkedToken, &linkedToken, sizeof(linkedToken), &retLen) && linkedToken.LinkedToken) {
         hTargetToken = linkedToken.LinkedToken;
     } else {
-        // 若没有拆分 Token（例如禁用 UAC 或已是管理员），直接复制原 Token
+        // 无拆分 Token(禁用 UAC 或本就是管理员):直接用原 Token
         hTargetToken = hUserToken;
     }
 
-    // 4. 复制为 Primary Token 并赋予全部访问权限
+    // 2. 复制为 Primary Token
     HANDLE hPrimaryToken = nullptr;
     if (!DuplicateTokenEx(hTargetToken, TOKEN_ALL_ACCESS, nullptr, SecurityImpersonation, TokenPrimary, &hPrimaryToken)) {
         if (outErrorCode) *outErrorCode = GetLastError();
         if (hTargetToken != hUserToken) CloseHandle(hTargetToken);
-        CloseHandle(hUserToken);
         return false;
     }
-
     if (hTargetToken != hUserToken) {
         CloseHandle(hTargetToken);
     }
-    CloseHandle(hUserToken);
 
-    // 5. 设置 Token Session 为当前目标桌面 Session
+    // 3. 绑定目标桌面会话
     SetTokenInformation(hPrimaryToken, TokenSessionId, &sessionId, sizeof(sessionId));
 
-    // 6. 创建对应用户环境块
+    // 4. 创建对应用户环境块
     LPVOID pEnv = nullptr;
     CreateEnvironmentBlock(&pEnv, hPrimaryToken, FALSE);
 
-    // 7. 配置启动信息并指定 WinSta0\Default 交互桌面
+    // 5. shell 路径:客户端在用户会话解析的完整路径优先(能看到用户级 pwsh),
+    //    无效时在本服务上下文重新解析
+    const FlavorInfo& fl = GetFlavorInfo(g_flavor);
+    ShellKind shell = fl.defaultShell;
+    std::wstring shellPath = shellPathOverride;
+    if (shellPath.empty() || shellPath.find(L'\\') == std::wstring::npos || !PathFileExistsW(shellPath.c_str())) {
+        shellPath = TerminalDetector::ResolveShell(shell).path;
+    }
+
+    // 6. 命令行与交互桌面
     STARTUPINFOW si = { sizeof(si) };
     si.lpDesktop = const_cast<LPWSTR>(L"WinSta0\\Default");
 
-    // 8. 构建最终命令行
     std::wstring terminalName;
     std::wstring cmdLine = TerminalDetector::BuildCommandLine(
-        preference,
+        shellPath,
+        shell,
+        terminalHost,
         execMode,
         customCommand,
         workingDirectory,
@@ -698,7 +969,7 @@ bool Service::LaunchElevatedProcessOnSession(
         *outLaunchedTerminal = terminalName;
     }
 
-    // 9. 调用 CreateProcessAsUserW 零 UAC 拉起终端
+    // 7. CreateProcessAsUserW 零 UAC 拉起
     PROCESS_INFORMATION pi = {0};
     std::vector<WCHAR> cmdLineBuf(cmdLine.begin(), cmdLine.end());
     cmdLineBuf.push_back(L'\0');

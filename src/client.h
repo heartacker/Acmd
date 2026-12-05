@@ -1,15 +1,17 @@
 #pragma once
 #include <windows.h>
 #include <string>
+#include "flavor.h"
 #include "ipc_protocol.h"
 
 namespace ACMD {
 
 class Client {
 public:
-    // 客户端核心启动入口
+    // 客户端核心启动入口:按形态连接对应服务
     static bool Launch(
-        TerminalPreference preference = TerminalPreference::kAuto,
+        AppFlavor flavor,
+        TerminalHost terminalHost = TerminalHost::kAuto,
         ExecMode execMode = ExecMode::kInteractive,
         const std::wstring& customCommand = L"",
         const std::wstring& workingDirectory = L"",
@@ -17,18 +19,20 @@ public:
     );
 
 private:
-    // 通过命名管道向 ACMDService 发送提权启动请求
+    // 通过本形态的命名管道向后台服务发送提权启动请求
     static bool LaunchViaPipe(
-        TerminalPreference preference,
+        AppFlavor flavor,
+        TerminalHost terminalHost,
         ExecMode execMode,
         const std::wstring& customCommand,
         const std::wstring& workingDirectory,
         std::wstring* outLaunchedTerminal
     );
 
-    // 服务不可用时的降级回退启动方式 (ShellExecute runas)
+    // 服务不可用时的降级回退启动方式(ShellExecute runas,带 UAC 弹窗)
     static bool LaunchFallback(
-        TerminalPreference preference,
+        AppFlavor flavor,
+        TerminalHost terminalHost,
         ExecMode execMode,
         const std::wstring& customCommand,
         const std::wstring& workingDirectory,

@@ -1,38 +1,45 @@
 #pragma once
 #include <windows.h>
-#include <string>
 
 namespace ACMD {
 
-static inline constexpr WCHAR kServiceName[] = L"ACMDService";
-static inline constexpr WCHAR kServiceDisplayName[] = L"ACMD (Admit Command) Service";
-static inline constexpr WCHAR kServiceDescription[] =
-    L"ACMD 后台服务：为普通用户提供免 UAC 弹窗秒级启动管理员 CMD 和 Windows Terminal 的提权支持。";
+// ---------------------------------------------------------------------------
+// 命名管道协议(v2)
+// 客户端与服务端同二进制发布;请求与响应均携带 structSize + protocolVersion,
+// 服务端强校验,不匹配一律拒绝执行(客户端随后降级走 runas 回退)。
+// ---------------------------------------------------------------------------
 
-static inline constexpr WCHAR kPipeName[] = L"\\\\.\\pipe\\ACMD_Elevation_Pipe";
-static inline constexpr WCHAR kLaunchEventName[] = L"Global\\ACMD_Launch_Event";
-static inline constexpr DWORD kControlLaunch = 130;
+static inline constexpr DWORD kProtocolVersion = 2;
 
-enum class TerminalPreference : DWORD {
-    kAuto = 0,     // 优先使用 Windows Terminal (wt.exe)，若未安装则回退至 cmd.exe
-    kForceCMD = 1, // 强制启动 cmd.exe
-    kForceWT = 2,  // 强制启动 Windows Terminal (wt.exe)
-    kCustom = 3    // 自定义执行命令
+// customCommand 缓冲区容量(含结尾 NUL 的数组长度)
+static inline constexpr DWORD kMaxCustomCommand = 2048;
+
+// 终端宿主选择
+enum class TerminalHost : DWORD {
+    kAuto = 0,    // 优先 Windows Terminal,未安装则回退普通控制台窗口
+    kConsole = 1, // 强制普通控制台窗口
+    kWT = 2,      // 强制 Windows Terminal
 };
 
+// 执行模式
 enum class ExecMode : DWORD {
-    kInteractive = 0,   // 无命令，纯交互终端
-    kCloseAfterRun = 1, // /c 模式：执行后退出
-    kKeepAfterRun = 2   // /k 模式：执行后保留窗口
+    kInteractive = 0,   // 无命令,纯交互终端
+    kCloseAfterRun = 1, // 执行完退出(cmd /c、pwsh -Command)
+    kKeepAfterRun = 2   // 执行完保留(cmd /k、pwsh -NoExit -Command)
 };
+
+// 服务自定义控制码:让服务按自身形态直接拉起一个管理员终端
+static inline constexpr DWORD kControlLaunch = 130;
 
 #pragma pack(push, 1)
 struct LaunchRequest {
-    DWORD structSize;
-    TerminalPreference preference;
+    DWORD structSize;   // 必须等于 sizeof(LaunchRequest)
+    DWORD protocolVersion;
+    TerminalHost terminalHost;
     ExecMode execMode;
-    WCHAR workingDirectory[MAX_PATH];
-    WCHAR customCommand[2048];
+    WCHAR shellPath[MAX_PATH];        // 客户端在用户会话解析的 shell 完整路径(空 = 服务端自行解析)
+    WCHAR workingDirectory[MAX_PATH]; // 调用方当前工作目录
+    WCHAR customCommand[kMaxCustomCommand]; // 原样透传给 shell 的命令(必须以 NUL 结尾且不超长)
 };
 
 struct LaunchResponse {

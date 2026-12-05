@@ -31,6 +31,11 @@ jobs:
         run: |
           msbuild ACMD.vcxproj /p:Configuration=Release /p:Platform=x64 /m
 
+      - name: Produce apwsh.exe variant
+        shell: pwsh
+        run: |
+          Copy-Item bin/x64/Release/acmd.exe bin/x64/Release/apwsh.exe
+
       - name: Build NSIS Setup Installer
         run: |
           makensis.exe acmd_setup.nsi
@@ -40,5 +45,6 @@ jobs:
         with:
           files: |
             bin/x64/Release/acmd.exe
+            bin/x64/Release/apwsh.exe
             acmd_setup.exe
           generate_release_notes: true

@@ -1,6 +1,10 @@
 #include <windows.h>
+#include <shellapi.h>
+#include <cwctype>
+#include <wchar.h>
 #include <string>
 #include <vector>
+#include "flavor.h"
 #include "ipc_protocol.h"
 #include "service.h"
 #include "client.h"
@@ -10,7 +14,7 @@
 using namespace ACMD;
 
 // 格式化命令行参数辅助函数
-std::vector<std::wstring> GetCommandLineArgs() {
+static std::vector<std::wstring> GetCommandLineArgs() {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::vector<std::wstring> args;
@@ -23,168 +27,278 @@ std::vector<std::wstring> GetCommandLineArgs() {
     return args;
 }
 
+// 判断 arg 是否为当前形态的"执行命令"开关;命中则设置执行模式并返回 true
+static bool MatchExecSwitch(AppFlavor flavor, const std::wstring& arg, ExecMode* execMode, bool* isFileSwitch) {
+    if (flavor == AppFlavor::kPowerShell) {
+        // pwsh 习惯:-Command 执行后退出,-NoExit 保留窗口,-File 运行脚本
+        if (arg == L"-c" || arg == L"-C" || _wcsicmp(arg.c_str(), L"-Command") == 0) {
+            *execMode = ExecMode::kCloseAfterRun;
+            return true;
+        }
+        if (arg == L"-k" || arg == L"-K" || _wcsicmp(arg.c_str(), L"-NoExit") == 0) {
+            *execMode = ExecMode::kKeepAfterRun;
+            return true;
+        }
+        if (_wcsicmp(arg.c_str(), L"-File") == 0) {
+            *execMode = ExecMode::kCloseAfterRun;
+            *isFileSwitch = true;
+            return true;
+        }
+    } else {
+        // cmd 习惯:/c 执行后退出,/k 保留窗口
+        if (arg == L"/c" || arg == L"-c" || arg == L"/C" || arg == L"-C") {
+            *execMode = ExecMode::kCloseAfterRun;
+            return true;
+        }
+        if (arg == L"/k" || arg == L"-k" || arg == L"/K" || arg == L"-K") {
+            *execMode = ExecMode::kKeepAfterRun;
+            return true;
+        }
+    }
+    return false;
+}
+
+// 形态对应的显式开关(用于提权重启时保持形态)
+static std::wstring GetFlavorFlag(AppFlavor flavor) {
+    return (flavor == AppFlavor::kPowerShell) ? L"--pwsh" : L"--cmd";
+}
+
+static std::wstring BuildHelpText(AppFlavor flavor) {
+    if (flavor == AppFlavor::kPowerShell) {
+        return
+            L"APWSH (Admin PowerShell) - 免 UAC 秒开管理员 PowerShell 终端\n\n"
+            L"用法:\n"
+            L"  apwsh.exe                        在当前目录秒开管理员 PowerShell\n"
+            L"  apwsh.exe --wt                   强制用 Windows Terminal 打开\n"
+            L"  apwsh.exe --console              强制用普通控制台窗口打开\n"
+            L"  apwsh.exe -c <命令>              执行命令后退出 (pwsh -Command 语义)\n"
+            L"  apwsh.exe -Command <命令>        同上\n"
+            L"  apwsh.exe -k <命令>              执行后保留窗口 (pwsh -NoExit 语义)\n"
+            L"  apwsh.exe -NoExit <命令>         同上\n"
+            L"  apwsh.exe -File <脚本> [参数]    以管理员运行脚本后退出\n"
+            L"  apwsh.exe --cmd                  本次切换为 CMD 形态 (等同 acmd)\n\n"
+            L"服务管理:\n"
+            L"  apwsh.exe --install              安装并注册 APWSH 后台服务\n"
+            L"  apwsh.exe --uninstall            停止并卸载 APWSH 后台服务\n"
+            L"  apwsh.exe --start / --stop       启动 / 停止后台服务\n"
+            L"  apwsh.exe --install --cmd        安装为 acmd (CMD 形态,相互独立)";
+    }
+
+    return
+        L"ACMD (Admit Command) - 免 UAC 秒开管理员 CMD 终端\n\n"
+        L"用法:\n"
+        L"  acmd.exe                 在当前目录秒开管理员 CMD (优先 Windows Terminal)\n"
+        L"  acmd.exe --wt            强制用 Windows Terminal 打开\n"
+        L"  acmd.exe --console       强制用普通控制台窗口打开\n"
+        L"  acmd.exe /c <命令>       在管理员终端执行命令,执行完后关闭窗口 (cmd /c 语义)\n"
+        L"  acmd.exe /k <命令>       在管理员终端执行命令,执行完后保留窗口 (cmd /k 语义)\n"
+        L"  acmd.exe -c/-k <命令>    等同于 /c /k\n"
+        L"  acmd.exe --pwsh          本次切换为 PowerShell 形态 (等同 apwsh)\n\n"
+        L"服务管理:\n"
+        L"  acmd.exe --install       安装并注册 ACMD 后台服务\n"
+        L"  acmd.exe --uninstall     停止并卸载 ACMD 后台服务\n"
+        L"  acmd.exe --start / --stop\n"
+        L"  acmd.exe --install --pwsh    安装为 apwsh (PowerShell 形态,相互独立)";
+}
+
+// 从原始命令行提取执行开关之后的全部内容,保留原始双引号与特殊符号
+static std::wstring ExtractCustomCommand(
+    const std::vector<std::wstring>& args,
+    int cmdSwitchArgIndex,
+    bool isFileSwitch
+) {
+    std::wstring customCommand;
+
+    std::wstring rawCmdLine = GetCommandLineW();
+    const auto& switchStr = args[static_cast<size_t>(cmdSwitchArgIndex)];
+    size_t pos = 0;
+    while ((pos = rawCmdLine.find(switchStr, pos)) != std::wstring::npos) {
+        // 确保找到的是独立参数(前后是空格或边界)
+        bool leftBoundary = (pos == 0 || iswspace(rawCmdLine[pos - 1]));
+        bool rightBoundary = (pos + switchStr.length() >= rawCmdLine.length() || iswspace(rawCmdLine[pos + switchStr.length()]));
+        if (leftBoundary && rightBoundary) {
+            size_t cmdStart = pos + switchStr.length();
+            while (cmdStart < rawCmdLine.length() && iswspace(rawCmdLine[cmdStart])) {
+                cmdStart++;
+            }
+            if (cmdStart < rawCmdLine.length()) {
+                customCommand = rawCmdLine.substr(cmdStart);
+            }
+            break;
+        }
+        pos += switchStr.length();
+    }
+
+    // 如果通过原始命令行查找失败,回退到 argv 拼接
+    if (customCommand.empty() && static_cast<size_t>(cmdSwitchArgIndex + 1) < args.size()) {
+        for (size_t i = static_cast<size_t>(cmdSwitchArgIndex + 1); i < args.size(); ++i) {
+            if (!customCommand.empty()) {
+                customCommand += L" ";
+            }
+            if (args[i].find(L' ') != std::wstring::npos) {
+                customCommand += L"\"" + args[i] + L"\"";
+            } else {
+                customCommand += args[i];
+            }
+        }
+    }
+
+    // -File 开关:把开关名补回命令开头,pwsh 侧原样透传
+    if (isFileSwitch && !customCommand.empty()) {
+        customCommand = L"-File " + customCommand;
+    }
+
+    // 外层成对双引号脱去一层,让 shell 自然处理
+    if (customCommand.length() >= 2 && customCommand.front() == L'"' && customCommand.back() == L'"') {
+        if (customCommand.find(L'"', 1) == customCommand.length() - 1) {
+            customCommand = customCommand.substr(1, customCommand.length() - 2);
+        }
+    }
+
+    return customCommand;
+}
+
 int WINAPI wWinMain(
     HINSTANCE hInstance,
     HINSTANCE hPrevInstance,
     LPWSTR lpCmdLine,
     int nShowCmd
 ) {
+    (void)hInstance;
+    (void)hPrevInstance;
+    (void)lpCmdLine;
+    (void)nShowCmd;
+
     auto args = GetCommandLineArgs();
 
-    // 1. 服务模式：当以 -service 参数启动时（由 SCM 调用）
+    // 1. 服务模式:当以 -service 参数启动时(由 SCM 调用),形态由 exe 名称决定
     if (args.size() > 1 && (args[1] == L"-service" || args[1] == L"--service")) {
-        Service::RunService();
+        Service::RunService(DetectFlavorFromModule());
         return 0;
     }
 
-    // 2. 服务管理参数
-    if (args.size() > 1) {
-        const auto& cmd = args[1];
-        if (cmd == L"-install" || cmd == L"--install" || cmd == L"/install") {
-            // 如果不是管理员权限，自动利用黑客手法 (UAC Bypass) 提权运行
-            if (!UACBypass::IsElevated()) {
-                if (UACBypass::ElevateAndRelaunch(L"--install")) {
-                    return 0;
-                }
-            }
+    // 2. 解析全局开关:形态(--cmd/--pwsh)与终端宿主(--wt/--console)
+    AppFlavor flavor = DetectFlavorFromModule();
+    TerminalHost terminalHost = TerminalHost::kAuto;
+    std::wstring verb; // install / uninstall / start / stop / help
 
-            return Service::Install() ? 0 : 1;
-        } else if (cmd == L"-uninstall" || cmd == L"--uninstall" || cmd == L"/uninstall") {
-            // 卸载也同样支持免手动提权
-            if (!UACBypass::IsElevated()) {
-                if (UACBypass::ElevateAndRelaunch(L"--uninstall")) {
-                    return 0;
-                }
-            }
-
-            if (Service::Uninstall()) {
-                MessageBoxW(nullptr, L"ACMD 服务已成功停止并卸载。", L"ACMD 卸载成功", MB_ICONINFORMATION | MB_OK);
-                return 0;
-            } else {
-                MessageBoxW(nullptr, L"卸载 ACMD 服务失败，请重试！", L"ACMD 错误", MB_ICONERROR | MB_OK);
-                return 1;
-            }
-        } else if (cmd == L"-start" || cmd == L"--start") {
-            if (!UACBypass::IsElevated()) {
-                if (UACBypass::ElevateAndRelaunch(L"--start")) {
-                    return 0;
-                }
-            }
-            Service::Start();
-            return 0;
-        } else if (cmd == L"-stop" || cmd == L"--stop") {
-            if (!UACBypass::IsElevated()) {
-                if (UACBypass::ElevateAndRelaunch(L"--stop")) {
-                    return 0;
-                }
-            }
-            Service::Stop();
-            return 0;
-        } else if (cmd == L"--help" || cmd == L"-h" || cmd == L"/?" || cmd == L"-?") {
-            std::wstring helpText =
-                L"ACMD (Admit Command) - 免 UAC 秒开管理员终端工具\n\n"
-                L"用法:\n"
-                L"  acmd.exe                 直接启动管理员终端 (优先 WT，回退 CMD)\n"
-                L"  acmd.exe --cmd           强制启动管理员 CMD\n"
-                L"  acmd.exe --wt            强制启动管理员 Windows Terminal\n"
-                L"  acmd.exe /c <命令>       在管理员终端中执行指定命令，执行完后立即退出\n"
-                L"  acmd.exe /k <命令>       在管理员终端中执行指定命令，执行完后保留窗口\n"
-                L"  acmd.exe -c <命令>       等同于 /c\n"
-                L"  acmd.exe -k <命令>       等同于 /k\n\n"
-                L"服务管理:\n"
-                L"  acmd.exe --install       自动绕过 UAC 并安装注册 ACMD 后台服务\n"
-                L"  acmd.exe --uninstall     自动绕过 UAC 并卸载 ACMD 后台服务\n"
-                L"  acmd.exe --start         启动 ACMD 后台服务\n"
-                L"  acmd.exe --stop          停止 ACMD 后台服务\n";
-            MessageBoxW(nullptr, helpText.c_str(), L"ACMD 帮助说明", MB_ICONINFORMATION | MB_OK);
-            return 0;
-        }
-    }
-
-    // 3. 客户端启动模式：解析偏好、执行模式与自定义命令
-    TerminalPreference preference = TerminalPreference::kAuto;
     ExecMode execMode = ExecMode::kInteractive;
-    std::wstring customCommand;
-
-    // 解析偏好和命令开关，同时提取原始命令行以避免破坏引号
     int cmdSwitchArgIndex = -1;
+    bool isFileSwitch = false;
+
     for (size_t i = 1; i < args.size(); ++i) {
         const auto& arg = args[i];
+
+        if (cmdSwitchArgIndex != -1) {
+            break; // 执行开关之后的所有内容都属于命令,停止解析
+        }
+
         if (arg == L"--cmd" || arg == L"-cmd") {
-            preference = TerminalPreference::kForceCMD;
+            flavor = AppFlavor::kCmd;
+        } else if (arg == L"--pwsh" || arg == L"-pwsh" || arg == L"--ps" || arg == L"-ps") {
+            flavor = AppFlavor::kPowerShell;
         } else if (arg == L"--wt" || arg == L"-wt") {
-            preference = TerminalPreference::kForceWT;
-        } else if (arg == L"/c" || arg == L"-c" || arg == L"/C" || arg == L"-C") {
-            execMode = ExecMode::kCloseAfterRun;
-            cmdSwitchArgIndex = static_cast<int>(i);
-            break; // /c 后面全部视作要执行的命令
-        } else if (arg == L"/k" || arg == L"-k" || arg == L"/K" || arg == L"-K") {
-            execMode = ExecMode::kKeepAfterRun;
-            cmdSwitchArgIndex = static_cast<int>(i);
-            break; // /k 后面全部视作要执行的命令
+            terminalHost = TerminalHost::kWT;
+        } else if (arg == L"--console" || arg == L"--no-wt") {
+            terminalHost = TerminalHost::kConsole;
+        } else if (verb.empty()) {
+            if (arg == L"-install" || arg == L"--install" || arg == L"/install") {
+                verb = L"install";
+            } else if (arg == L"-uninstall" || arg == L"--uninstall" || arg == L"/uninstall") {
+                verb = L"uninstall";
+            } else if (arg == L"-start" || arg == L"--start" || arg == L"/start") {
+                verb = L"start";
+            } else if (arg == L"-stop" || arg == L"--stop" || arg == L"/stop") {
+                verb = L"stop";
+            } else if (arg == L"--help" || arg == L"-h" || arg == L"/?" || arg == L"-?") {
+                verb = L"help";
+            } else if (MatchExecSwitch(flavor, arg, &execMode, &isFileSwitch)) {
+                cmdSwitchArgIndex = static_cast<int>(i);
+            }
         }
     }
 
+    const FlavorInfo& fl = GetFlavorInfo(flavor);
+
+    // 3. 服务管理动词:--cmd/--pwsh 决定操作哪个形态的独立服务
+    if (verb == L"install") {
+        if (!UACBypass::IsElevated()) {
+            if (UACBypass::ElevateAndRelaunch(GetFlavorFlag(flavor) + L" --install")) {
+                return 0;
+            }
+        }
+        return Service::Install(flavor) ? 0 : 1;
+    }
+
+    if (verb == L"uninstall") {
+        if (!UACBypass::IsElevated()) {
+            if (UACBypass::ElevateAndRelaunch(GetFlavorFlag(flavor) + L" --uninstall")) {
+                return 0;
+            }
+        }
+        if (Service::Uninstall(flavor)) {
+            std::wstring msg = std::wstring(fl.productName) + L" 服务已成功停止并卸载。";
+            MessageBoxW(nullptr, msg.c_str(), L"ACMD 卸载成功", MB_ICONINFORMATION | MB_OK);
+            return 0;
+        }
+        MessageBoxW(nullptr, L"卸载服务失败,请重试!", L"ACMD 错误", MB_ICONERROR | MB_OK);
+        return 1;
+    }
+
+    if (verb == L"start") {
+        if (!UACBypass::IsElevated()) {
+            if (UACBypass::ElevateAndRelaunch(GetFlavorFlag(flavor) + L" --start")) {
+                return 0;
+            }
+        }
+        Service::Start(flavor);
+        return 0;
+    }
+
+    if (verb == L"stop") {
+        if (!UACBypass::IsElevated()) {
+            if (UACBypass::ElevateAndRelaunch(GetFlavorFlag(flavor) + L" --stop")) {
+                return 0;
+            }
+        }
+        Service::Stop(flavor);
+        return 0;
+    }
+
+    if (verb == L"help") {
+        MessageBoxW(nullptr, BuildHelpText(flavor).c_str(), L"ACMD 帮助说明", MB_ICONINFORMATION | MB_OK);
+        return 0;
+    }
+
+    // 4. 客户端启动模式:提取执行开关之后的自定义命令
+    std::wstring customCommand;
     if (cmdSwitchArgIndex != -1) {
-        // 从原始命令行完整提取 /c 或 /k 之后的内容，保留原始双引号与特殊符号
-        std::wstring rawCmdLine = GetCommandLineW();
-        // 查找开关在原始命令行中的位置
-        const auto& switchStr = args[cmdSwitchArgIndex];
-        size_t pos = 0;
-        while ((pos = rawCmdLine.find(switchStr, pos)) != std::wstring::npos) {
-            // 确保找到的是独立参数（前后是空格或边界）
-            bool leftBoundary = (pos == 0 || iswspace(rawCmdLine[pos - 1]));
-            bool rightBoundary = (pos + switchStr.length() >= rawCmdLine.length() || iswspace(rawCmdLine[pos + switchStr.length()]));
-            if (leftBoundary && rightBoundary) {
-                size_t cmdStart = pos + switchStr.length();
-                while (cmdStart < rawCmdLine.length() && iswspace(rawCmdLine[cmdStart])) {
-                    cmdStart++;
-                }
-                if (cmdStart < rawCmdLine.length()) {
-                    customCommand = rawCmdLine.substr(cmdStart);
-                }
-                break;
-            }
-            pos += switchStr.length();
-        }
-
-        // 如果通过原始命令行查找失败，回退到 argv 拼接
-        if (customCommand.empty() && static_cast<size_t>(cmdSwitchArgIndex + 1) < args.size()) {
-            for (size_t i = cmdSwitchArgIndex + 1; i < args.size(); ++i) {
-                if (!customCommand.empty()) {
-                    customCommand += L" ";
-                }
-                if (args[i].find(L' ') != std::wstring::npos) {
-                    customCommand += L"\"" + args[i] + L"\"";
-                } else {
-                    customCommand += args[i];
-                }
-            }
-        }
+        customCommand = ExtractCustomCommand(args, cmdSwitchArgIndex, isFileSwitch);
     }
 
-    // 如果指定了 customCommand 但外层被双引号包围且内部没有成对引号破坏，可以去掉一层外围引号或直接透传
-    if (customCommand.length() >= 2 && customCommand.front() == L'"' && customCommand.back() == L'"') {
-        // 仅当只有首尾引号时脱去外层引号，让 cmd.exe /c "..." 自然处理
-        if (customCommand.find(L'"', 1) == customCommand.length() - 1) {
-            customCommand = customCommand.substr(1, customCommand.length() - 2);
-        }
-    }
-
-    // 获取当前调用方目录
-    WCHAR curDir[MAX_PATH] = {0};
-    GetCurrentDirectoryW(MAX_PATH, curDir);
-
-    std::wstring launchedTerm;
-    bool success = Client::Launch(preference, execMode, customCommand, curDir, &launchedTerm);
-
-    if (!success) {
+    // 5. 长度校验:超长命令直接报错,绝不截断后以管理员权限执行
+    if (customCommand.size() >= kMaxCustomCommand) {
         MessageBoxW(
             nullptr,
-            L"未能成功启动管理员终端。\n提示：如果是首次运行，请右键以管理员运行一次安装服务脚本。",
-            L"ACMD 启动失败",
+            L"要执行的命令过长(超过 2047 字符),已取消执行。\n请缩短命令或改用脚本文件。",
+            L"ACMD 错误",
             MB_ICONERROR | MB_OK
         );
+        return 1;
+    }
+
+    // 6. 获取当前调用方目录
+    WCHAR curDir[MAX_PATH] = {0};
+    GetCurrentDirectoryW(MAX_PATH, curDir);
+    std::wstring workDir = curDir;
+
+    // 7. 启动
+    bool success = Client::Launch(flavor, terminalHost, execMode, customCommand, workDir, nullptr);
+
+    if (!success) {
+        std::wstring msg = L"未能成功启动管理员终端。\n提示:如果是首次运行,请先执行 " +
+                           std::wstring(fl.exeName) + L" --install 安装后台服务。";
+        MessageBoxW(nullptr, msg.c_str(), L"ACMD 启动失败", MB_ICONERROR | MB_OK);
         return 1;
     }
 

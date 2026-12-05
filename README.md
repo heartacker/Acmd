@@ -1,33 +1,123 @@
-# ACMD (Admit Command)
+# ACMD / APWSH
 
-**ACMD** 是一个轻量、高效的 Windows 免 UAC 秒级提权终端启动工具。
+**ACMD (Admit Command)** 与 **APWSH (Admin PowerShell)** 是一对轻量、高效的 Windows 免 UAC 秒级提权终端启动工具:**同一份代码、同一个二进制**,按 exe 名称提供两种**完全独立**的形态。
 
-通过利用 Windows 本地系统服务（LocalSystem）与活跃用户桌面会话的 Linked Token 拆分提权机制，实现普通用户双击或在命令行调用时，**无任何 UAC 弹窗干扰，直接秒级拉起具有管理员权限的终端**。
+- **`acmd.exe`** —— 双击或命令行调用,无 UAC 弹窗秒开**管理员 CMD**(cmd 习惯:`/c` `/k`)
+- **`apwsh.exe`** —— 无 UAC 弹窗秒开**管理员 PowerShell**(pwsh 习惯:`-Command` `-NoExit` `-File`)
+
+两者各自拥有独立的 Windows 服务、命名管道与安装目录,可以**同时安装、独立卸载、互不影响**。
 
 ---
 
 ## ✨ 核心特性
 
-1. **零 UAC 弹窗秒级提权**：
-   - 依赖本地后台服务 `ACMDService`（基于 Session 0 提权中继架构）。
+1. **零 UAC 弹窗秒级提权**:
+   - 依赖本地后台服务(`ACMDService` / `APWSHService`,基于 Session 0 提权中继架构)。
    - 双击或 CLI 调用均无需经历 Windows 系统的 UAC 确认弹窗。
-2. **智能检测与无缝兼容**：
-   - **默认行为**：启动时自动探测系统中是否安装了 **Windows Terminal (`wt.exe`)**。
-   - 若检测到 Windows Terminal，则直接启动高权限的 Windows Terminal 终端；若未安装，则自动优雅回退至系统管理员 **CMD (`cmd.exe`)**。
-3. **工作目录智能继承**：
-   - 在任意目录下通过命令行执行 `acmd`，打开的管理员终端会自动定位在**当前所在的工作目录**。
-4. **多模式灵活调用**：
-   - 支持强制启动 CMD (`acmd --cmd`)。
-   - 支持强制启动 Windows Terminal (`acmd --wt`)。
-   - 支持在管理员终端中执行自定义命令 (`acmd -c <command>`)。
-5. **降级保障机制**：
-   - 若后台服务未安装或异常停止，程序会自动降级采用标准 `ShellExecute(runas)` 方式提权，确保随时可用。
+2. **一份代码两种形态,完全独立**:
+   - `acmd` → 独立服务 `ACMDService`、独立管道 `\\.\pipe\ACMD_Elevation_Pipe`、安装于 `C:\Program Files\ACMD`。
+   - `apwsh` → 独立服务 `APWSHService`、独立管道 `\\.\pipe\APWSH_Elevation_Pipe`、安装于 `C:\Program Files\APWSH`。
+   - 可同时安装;卸载/启停其中一个不影响另一个。
+3. **智能检测与无缝兼容**:
+   - 终端宿主:优先 **Windows Terminal (`wt.exe`)**,未安装自动回退普通控制台窗口;`--wt` / `--console` 可强制。
+   - PowerShell:优先 **pwsh.exe (PowerShell 7+)**,未安装自动回退系统自带 **powershell.exe**。
+4. **工作目录智能继承**:
+   - 在任意目录下执行 `acmd` / `apwsh`,打开的管理员终端自动定位在**当前工作目录**。
+5. **符合各自 shell 的命令习惯**:
+   - `acmd /c`、`acmd /k` 复刻 `cmd /c`、`cmd /k`。
+   - `apwsh -c/-Command`、`apwsh -k/-NoExit`、`apwsh -File` 复刻 pwsh 对应语义。
+   - 开关之后的参数**原文透传**,引号与特殊符号不破坏。
+6. **降级保障机制**:
+   - 若后台服务未安装或异常停止,自动降级为标准 `ShellExecute(runas)`(带 UAC 弹窗),确保随时可用。
+7. **安全加固**(详见下方安全模型):
+   - 管道调用者身份校验、协议强校验、超长命令拒绝执行、规范安装路径。
+
+---
+
+## 🛡️ 安全模型(重要,请务必阅读)
+
+本项目在系统上运行一个以 LocalSystem 身份常驻的服务,并通过它拉起管理员权限进程,因此安全性是第一设计目标:
+
+1. **管道调用者身份校验**(核心防线):
+   - 服务收到请求后,通过 `GetNamedPipeClientProcessId` → `OpenProcess` → `OpenProcessToken` 取得**客户端进程的真实用户 SID**,与目标桌面会话用户的 SID 比对。
+   - **只有同一用户(或 LocalSystem)的进程**可以发起提权请求;本机其他用户(包括低权限恶意进程)的请求一律返回 `ERROR_ACCESS_DENIED` 拒绝执行。
+   - 客户端进程在请求期间退出、或无法打开时,同样拒绝(失败关闭)。
+2. **协议强校验**:
+   - 请求与响应均携带 `structSize` + `protocolVersion`,服务端逐连接校验,不匹配一律拒绝执行,客户端也不会消费不匹配的响应。
+3. **拒绝静默截断**:
+   - 超过 2047 字符的命令在客户端即报错终止,绝不截断成半条命令后以管理员权限执行。
+4. **规范安装路径**:
+   - 服务二进制永远部署在 `%ProgramFiles%` 下的固定目录(普通用户不可写);更新时对旧服务注册的任意路径**只读**用于版本比较,绝不向其写入,杜绝服务二进制劫持。
+5. **PATH 去重**:
+   - 安装时按 `;` 拆分逐项精确比较后再追加,避免子串误判导致的 PATH 污染。
+6. **关于 `--install` 的自动提权(如实说明)**:
+   - 安装服务本身需要管理员权限。`--install` 会优先通过 `ICMLuaUtil` COM 接口自动提权——**它只是让"管理员组成员"免去一次 UAC 确认弹窗**;标准用户账户仍会弹出凭据窗口,必须输入管理员密码才能继续。
+   - 它**不能**让标准用户绕过管理员凭据获得提权。
+7. **已知权衡(诚实声明)**:
+   - 任何以**同一用户**身份运行的进程(包括用户会话内的恶意软件)都可以通过该服务请求管理员终端而不触发任何弹窗——这是此类"服务中继免 UAC"工具的固有属性,与同类工具面临相同的权衡。
+   - 若在某台机器上这不为你所接受,请执行 `acmd --uninstall` / `apwsh --uninstall` 移除服务,程序将自动降级为带 UAC 弹窗的 `runas` 模式。
+
+---
+
+## 🚀 快速使用
+
+### 1. 安装
+
+- **命令行安装**(推荐):
+  ```cmd
+  acmd.exe --install          # 安装 ACMD 形态 → C:\Program Files\ACMD + ACMDService
+  apwsh.exe --install         # 安装 APWSH 形态 → C:\Program Files\APWSH + APWSHService
+  acmd.exe --install --pwsh   # 同上(用 acmd 安装 apwsh 形态)
+  ```
+  - 两个形态可同时安装,相互独立。
+  - 安装会自动:部署到规范目录、注册自启动服务(含失败自动重启)、加入系统 PATH、创建桌面快捷方式。
+  - 首次安装会尝试自动提权(管理员组成员免确认弹窗;标准用户需输入管理员凭据)。
+- **NSIS 安装包**:`acmd_setup.exe` 提供"选择安装形态"页面,可勾选 acmd、apwsh 或两者同时安装。
+- **开发场景**:仓库根目录的 `安装服务(管理员运行).bat` 支持选择把当前目录的 exe 注册为服务。
+
+### 2. 日常使用
+
+- **方式一(双击运行)**:双击 `acmd.exe` / `apwsh.exe` 或桌面快捷方式,立即无感秒开对应的管理员终端。
+- **方式二(命令行随时调用)**:在任意文件资源管理器地址栏或终端输入 `acmd` / `apwsh` 回车,在当前目录秒开管理员终端。
+
+---
+
+## ⌨️ 命令行参数
+
+### acmd(CMD 习惯)
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `acmd` | 在当前目录秒开管理员 CMD(优先 Windows Terminal,回退控制台) |
+| `acmd --wt` / `acmd --console` | 强制 Windows Terminal / 普通控制台窗口 |
+| `acmd /c <命令>` / `acmd -c <命令>` | **复刻 cmd /c**:在管理员终端执行命令,执行完关闭窗口 |
+| `acmd /k <命令>` / `acmd -k <命令>` | **复刻 cmd /k**:执行命令后保留窗口 |
+| `acmd --pwsh` | 本次调用切换为 PowerShell 形态(等同 apwsh) |
+| `acmd --install [--cmd\|--pwsh]` | 安装对应形态的独立服务(默认本形态) |
+| `acmd --uninstall` / `--start` / `--stop` | 卸载 / 启动 / 停止本形态服务 |
+| `acmd -service` | 供 Windows 服务控制管理器调用的服务入口 |
+
+### apwsh(pwsh 习惯)
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `apwsh` | 在当前目录秒开管理员 PowerShell(优先 pwsh.exe,回退 powershell.exe) |
+| `apwsh --wt` / `apwsh --console` | 强制 Windows Terminal / 普通控制台窗口 |
+| `apwsh -c <命令>` / `apwsh -Command <命令>` | **pwsh -Command 语义**:执行命令后退出 |
+| `apwsh -k <命令>` / `apwsh -NoExit <命令>` | **pwsh -NoExit 语义**:执行命令后保留窗口 |
+| `apwsh -File <脚本> [参数]` | 以管理员运行 PowerShell 脚本,运行完退出 |
+| `apwsh --cmd` | 本次调用切换为 CMD 形态(等同 acmd) |
+| `apwsh --install [--pwsh\|--cmd]` | 安装对应形态的独立服务(默认本形态) |
+| `apwsh --uninstall` / `--start` / `--stop` | 卸载 / 启动 / 停止本形态服务 |
+| `apwsh -service` | 供 Windows 服务控制管理器调用的服务入口 |
+
+> 说明:`-c`/`-k` 是两个形态通用的执行语义开关;`-Command`/`-NoExit`/`-File` 是 apwsh 形态的别名。开关之后的全部参数原样透传给目标 shell(引号、管道、重定向等不破坏)。命令超过 2047 字符会直接报错而不是截断执行。
 
 ---
 
 ## 🛠️ 底层架构与提权原理
 
-### 1. 提权中继时序图 (Sequence Diagram)
+### 1. 提权中继时序图(以 acmd 为例,apwsh 同理)
 
 ```mermaid
 sequenceDiagram
@@ -36,11 +126,11 @@ sequenceDiagram
     participant Client as 💻 acmd.exe (普通用户 Session)
     participant Service as ⚙️ ACMDService (Session 0 / SYSTEM)
     participant Windows as 🛡️ Windows 内核与安全子系统
-    participant Terminal as 🚀 管理员终端 (WT / CMD)
+    participant Terminal as 🚀 管理员终端 (WT + CMD / PowerShell)
 
     User->>Client: 双击运行或命令行调用 acmd
-    Client->>Service: 连接命名管道 \\.\pipe\ACMD_Elevation_Pipe<br/>(发送终端偏好、当前工作目录、自定义命令)
-    Note over Service: 接收提权请求并开始执行中继
+    Client->>Service: 连接命名管道 \\.\pipe\ACMD_Elevation_Pipe<br/>(发送终端偏好、shell 路径、工作目录、自定义命令)
+    Note over Service: ① 协议强校验 (structSize + version)<br/>② 调用者身份校验 (客户端用户 SID == 会话用户 SID)
     Service->>Windows: WTSGetActiveConsoleSessionId() (获取目标桌面 Session)
     Service->>Windows: WTSQueryUserToken() (查询当前登录用户 Token)
     Service->>Windows: GetTokenInformation(TokenLinkedToken) (提取锁存的管理员提权 Token)
@@ -52,31 +142,34 @@ sequenceDiagram
     Service-->>Client: 返回执行成功响应
 ```
 
-### 2. 架构拓扑图 (Architecture Diagram)
+### 2. 架构拓扑图(两形态完全独立)
 
 ```mermaid
 flowchart TD
     subgraph UserSession["🖥️ 普通用户会话 (Interactive Session)"]
-        User["👤 用户操作 (双击 acmd.exe / CLI)"] --> Client["acmd.exe (Medium IL)"]
-        Client --> PipeClient["Named Pipe Client"]
-        TargetTerminal["🚀 管理员终端 (Windows Terminal / CMD)"]
+        User["👤 双击 / CLI"] --> ClientCmd["acmd.exe (Medium IL)"]
+        User --> ClientPs["apwsh.exe (Medium IL)"]
+        TargetCmd["🚀 管理员 CMD"]
+        TargetPs["🚀 管理员 PowerShell"]
     end
 
-    subgraph SystemSession["⚙️ 系统服务 (Session 0 - NT AUTHORITY\\SYSTEM)"]
-        PipeServer["Named Pipe Server<br/>(\\\\.\\pipe\\ACMD_Elevation_Pipe)"]
-        TokenManager["Token 提取器<br/>(WTSQueryUserToken ➔ TokenLinkedToken)"]
-        ProcessLauncher["进程启动器<br/>(CreateProcessAsUserW on WinSta0\\Default)"]
-
-        PipeServer --> TokenManager
-        TokenManager --> ProcessLauncher
+    subgraph SystemSession["⚙️ 系统服务 (Session 0 - NT AUTHORITY\\SYSTEM, 两服务独立)"]
+        PipeCmd["ACMDService<br/>\\\\.\\pipe\\ACMD_Elevation_Pipe"]
+        PipePs["APWSHService<br/>\\\\.\\pipe\\APWSH_Elevation_Pipe"]
+        TokenManager["Token 提取器<br/>身份校验 ➔ TokenLinkedToken ➔ CreateProcessAsUserW"]
+        PipeCmd --> TokenManager
+        PipePs --> TokenManager
     end
 
-    PipeClient -- "发送提权请求 (参数 + 目录)" --> PipeServer
-    ProcessLauncher -- "零 UAC 秒级拉起高权限进程" --> TargetTerminal
+    ClientCmd -- "提权请求" --> PipeCmd
+    ClientPs -- "提权请求" --> PipePs
+    TokenManager -- "零 UAC 秒开高权限进程" --> TargetCmd
+    TokenManager -- "零 UAC 秒开高权限进程" --> TargetPs
 
     style UserSession fill:#f8fafc,stroke:#3b82f6,stroke-width:2px
     style SystemSession fill:#fdfbf7,stroke:#f59e0b,stroke-width:2px
-    style TargetTerminal fill:#ecfdf5,stroke:#10b981,stroke-width:2px
+    style TargetCmd fill:#ecfdf5,stroke:#10b981,stroke-width:2px
+    style TargetPs fill:#ecfdf5,stroke:#10b981,stroke-width:2px
 ```
 
 ---
@@ -87,66 +180,44 @@ flowchart TD
 ACMD/
 ├── ACMD.sln                       # Visual Studio 解决方案文件
 ├── ACMD.vcxproj                   # Visual Studio 项目文件
-├── acmd.exe                       # 已编译的 x64 Release 二进制程序
-├── build.bat                      # 一键编译脚本 (自动调用 MSBuild)
-├── 安装服务(管理员运行).bat        # 一键安装并注册后台服务 (含自动配置 PATH)
-├── 卸载服务(管理员运行).bat        # 一键停止并注销服务
-├── README.md                      # 项目说明文档
+├── build.bat                      # 一键编译脚本 (产出 acmd.exe + apwsh.exe)
+├── acmd_setup.nsi                 # NSIS 安装包脚本 (支持勾选安装 acmd / apwsh)
+├── 安装服务(管理员运行).bat        # 开发场景:选择形态注册仓库目录下的服务
+├── 卸载服务(管理员运行).bat        # 开发场景:选择形态停止并注销服务
+├── README.md
 ├── src/
-│   ├── main.cpp                   # 应用程序主入口 (CLI / 客户端 / 服务模式分发)
-│   ├── ipc_protocol.h             # 进程间通信 (IPC) 协议与数据结构
-│   ├── terminal_detector.h/.cpp   # 终端探测器 (Windows Terminal / CMD / 工作目录构建)
-│   ├── service.h/.cpp             # Windows Service 实现 & Token 提权拉起引擎
-│   └── client.h/.cpp              # 客户端 IPC 请求与降级调度
-└── resources/
-    ├── resource.h                 # 资源定义头文件
-    ├── ACMD.rc                    # 资源脚本 (版本信息与图标)
-    ├── app.ico                    # 程序图标
-    └── app.manifest               # asInvoker 清单 (防止客户端被 UAC 拦截)
+│   ├── flavor.h                   # 双形态定义 (exe 名 / 服务名 / 管道 / 安装目录)
+│   ├── main.cpp                   # 主入口 (形态检测 / CLI 解析 / 模式分发)
+│   ├── ipc_protocol.h             # 管道协议 v2 (强校验字段)
+│   ├── terminal_detector.h/.cpp   # 终端与 shell 探测 (WT / CMD / pwsh / powershell)
+│   ├── service.h/.cpp             # 服务实现 & Token 提权引擎 & 身份校验
+│   ├── client.h/.cpp              # 客户端 IPC 请求与降级调度
+│   └── uac_bypass.h/.cpp          # ICMLuaUtil 自动提权 + runas 回退
+├── resources/                     # 图标、清单 (asInvoker)、版本资源
+└── tools/update_version.ps1       # 构建时从 git tag 生成 version.h
 ```
-
----
-
-## 🚀 快速使用
-
-### 1. 一键免 UAC 安装服务（无需手动管理员权限）
-- 直接在终端中执行：
-  ```cmd
-  acmd.exe --install
-  ```
-- **黑客提权引擎（UAC Bypass）** 会自动在后台利用 `ICMLuaUtil` COM / `fodhelper` 级联提权手段，自动完成系统服务注册与启动，**无需手动右键以管理员身份运行**。
-
-### 2. 日常使用
-- **方式一（双击运行）**：
-  - 直接双击 `acmd.exe`，立即无感秒开管理员 Windows Terminal / CMD。
-- **方式二（命令行随时调用）**：
-  - 在任意文件资源管理器地址栏或终端中输入 `acmd` 并回车，即可在当前目录秒开管理员终端。
-
----
-
-## ⌨️ 命令行参数
-
-| 命令 | 说明 |
-| :--- | :--- |
-| `acmd` | 默认启动：优先拉起 Windows Terminal，若未安装则拉起 CMD |
-| `acmd --cmd` | 强制拉起管理员 CMD 终端 |
-| `acmd --wt` | 强制拉起管理员 Windows Terminal 终端 |
-| `acmd /c <命令>` / `acmd -c <命令>` | **复刻 cmd /c**：在管理员终端中执行指定命令，**执行完后立即退出** |
-| `acmd /k <命令>` / `acmd -k <命令>` | **复刻 cmd /k**：在管理员终端中执行指定命令，**执行完后保留窗口** |
-| `acmd --install` | **自动免 UAC 提权**安装并注册后台系统服务 |
-| `acmd --uninstall` | **自动免 UAC 提权**停止并卸载后台服务 |
-| `acmd --start` / `acmd --stop` | 启动 / 停止后台服务 |
-| `acmd -service` | 供 Windows 服务控制管理器调用的服务入口 |
 
 ---
 
 ## 🔨 编译构建
 
-本项目使用标准 C++20 与 Win32 API 编写，无第三方外部依赖。
+本项目使用标准 C++20 与 Win32 API 编写,无第三方外部依赖。
 
-- **一键脚本编译**：直接双击运行项目根目录下的 **`build.bat`** 即可。
-- **Visual Studio 编译**：打开 `ACMD.sln` 并选择 `Release | x64` 生成解决方案。
-- **MSBuild 命令行编译**：
+- **一键脚本编译**:直接运行项目根目录的 **`build.bat`**,同时产出 `acmd.exe` 与 `apwsh.exe`(同一二进制,两个名字)。
+- **Visual Studio 编译**:打开 `ACMD.sln` 并选择 `Release | x64` 生成解决方案。
+- **MSBuild 命令行编译**:
   ```cmd
   MSBuild ACMD.vcxproj /p:Configuration=Release /p:Platform=x64
   ```
+- 构建产物 `acmd.exe` 直接复制/重命名为 `apwsh.exe` 即可获得 PowerShell 形态,二者行为完全一致(按文件名区分)。
+
+---
+
+## ❓ 常见问题
+
+- **`acmd --cmd` 的行为和旧版本不一样了?**
+  旧版本 `--cmd` 表示"强制用 cmd 而不是 Windows Terminal";新版本中 shell 种类(`--cmd`/`--pwsh`)与终端宿主(`--wt`/`--console`)是两个正交开关,旧的"不要 WT"语义现在用 `--console` 表达。
+- **没有安装 PowerShell 7 会怎样?**
+  apwsh 自动回退到系统自带的 Windows PowerShell 5.1(`powershell.exe`),任何 Windows 都可用。
+- **卸载会删除另一个形态吗?**
+  不会。`acmd --uninstall` 只删除 `ACMDService`,`apwsh --uninstall` 只删除 `APWSHService`,两者完全独立。NSIS 控制面板卸载则会同时清理两个形态。

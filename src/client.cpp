@@ -2,50 +2,56 @@
 #include "service.h"
 #include "terminal_detector.h"
 #include <shellapi.h>
-#include <iostream>
 
 #pragma comment(lib, "shell32.lib")
 
 namespace ACMD {
 
 bool Client::Launch(
-    TerminalPreference preference,
+    AppFlavor flavor,
+    TerminalHost terminalHost,
     ExecMode execMode,
     const std::wstring& customCommand,
     const std::wstring& workingDirectory,
     std::wstring* outLaunchedTerminal
 ) {
-    // 1. 优先尝试通过命名管道零 UAC 请求后台服务
-    if (LaunchViaPipe(preference, execMode, customCommand, workingDirectory, outLaunchedTerminal)) {
+    // 1. 优先通过本形态的命名管道零 UAC 请求后台服务
+    if (LaunchViaPipe(flavor, terminalHost, execMode, customCommand, workingDirectory, outLaunchedTerminal)) {
         return true;
     }
 
-    // 2. 如果服务未启动，尝试启动服务并重试一次管道连接
-    if (!Service::IsRunning()) {
-        Service::Start();
-        Sleep(300);
-        if (LaunchViaPipe(preference, execMode, customCommand, workingDirectory, outLaunchedTerminal)) {
-            return true;
+    // 2. 服务已安装但未运行:尝试拉起并轮询等待(最多约 3 秒)
+    if (Service::IsInstalled(flavor) && !Service::IsRunning(flavor)) {
+        if (Service::Start(flavor)) {
+            for (int i = 0; i < 10 && !Service::IsRunning(flavor); ++i) {
+                Sleep(300);
+            }
+            if (LaunchViaPipe(flavor, terminalHost, execMode, customCommand, workingDirectory, outLaunchedTerminal)) {
+                return true;
+            }
         }
     }
 
-    // 3. 服务未安装或无法连接时，执行降级回退 (带 UAC 弹窗)
-    return LaunchFallback(preference, execMode, customCommand, workingDirectory, outLaunchedTerminal);
+    // 3. 服务未安装或无法连接时,降级回退(带 UAC 弹窗)
+    return LaunchFallback(flavor, terminalHost, execMode, customCommand, workingDirectory, outLaunchedTerminal);
 }
 
 bool Client::LaunchViaPipe(
-    TerminalPreference preference,
+    AppFlavor flavor,
+    TerminalHost terminalHost,
     ExecMode execMode,
     const std::wstring& customCommand,
     const std::wstring& workingDirectory,
     std::wstring* outLaunchedTerminal
 ) {
-    if (!WaitNamedPipeW(kPipeName, 500)) {
+    const FlavorInfo& fl = GetFlavorInfo(flavor);
+
+    if (!WaitNamedPipeW(fl.pipeName, 500)) {
         return false;
     }
 
     HANDLE hPipe = CreateFileW(
-        kPipeName,
+        fl.pipeName,
         GENERIC_READ | GENERIC_WRITE,
         0,
         nullptr,
@@ -60,10 +66,15 @@ bool Client::LaunchViaPipe(
 
     LaunchRequest req = {0};
     req.structSize = sizeof(req);
-    req.preference = preference;
+    req.protocolVersion = kProtocolVersion;
+    req.terminalHost = terminalHost;
     req.execMode = execMode;
 
-    // 获取当前工作目录（如果调用者未显式传递）
+    // shell 完整路径在用户会话解析(能看到用户级安装的 pwsh),交由服务端优先使用
+    ShellTarget shell = TerminalDetector::ResolveShell(fl.defaultShell);
+    wcsncpy_s(req.shellPath, shell.path.c_str(), _TRUNCATE);
+
+    // 获取当前工作目录(如果调用者未显式传递)
     std::wstring effectiveWorkDir = workingDirectory;
     if (effectiveWorkDir.empty()) {
         WCHAR curDir[MAX_PATH] = {0};
@@ -85,7 +96,8 @@ bool Client::LaunchViaPipe(
     BOOL readOk = ReadFile(hPipe, &resp, sizeof(resp), &bytesRead, nullptr);
     CloseHandle(hPipe);
 
-    if (readOk && resp.success) {
+    // 响应强校验:大小与 structSize 不匹配视为服务不可用
+    if (readOk && bytesRead == sizeof(resp) && resp.structSize == sizeof(resp) && resp.success) {
         if (outLaunchedTerminal) {
             *outLaunchedTerminal = resp.launchedTerminal;
         }
@@ -96,21 +108,17 @@ bool Client::LaunchViaPipe(
 }
 
 bool Client::LaunchFallback(
-    TerminalPreference preference,
+    AppFlavor flavor,
+    TerminalHost terminalHost,
     ExecMode execMode,
     const std::wstring& customCommand,
     const std::wstring& workingDirectory,
     std::wstring* outLaunchedTerminal
 ) {
-    bool useWT = false;
+    const FlavorInfo& fl = GetFlavorInfo(flavor);
 
-    if (preference == TerminalPreference::kForceWT) {
-        useWT = true;
-    } else if (preference == TerminalPreference::kForceCMD) {
-        useWT = false;
-    } else if (preference == TerminalPreference::kAuto) {
-        useWT = TerminalDetector::IsWindowsTerminalAvailable();
-    }
+    ShellTarget shell = TerminalDetector::ResolveShell(fl.defaultShell);
+    std::wstring shellArgs = TerminalDetector::BuildShellArgs(fl.defaultShell, execMode, customCommand);
 
     std::wstring effectiveWorkDir = workingDirectory;
     if (effectiveWorkDir.empty()) {
@@ -119,7 +127,9 @@ bool Client::LaunchFallback(
         effectiveWorkDir = curDir;
     }
 
-    std::wstring cmdSwitch = (execMode == ExecMode::kCloseAfterRun) ? L"/c" : L"/k";
+    bool useWT = (terminalHost == TerminalHost::kWT) ||
+                 (terminalHost == TerminalHost::kAuto && TerminalDetector::IsWindowsTerminalAvailable());
+
     HINSTANCE hInst = nullptr;
 
     if (useWT) {
@@ -129,37 +139,36 @@ bool Client::LaunchFallback(
 
         std::wstring params;
         if (!effectiveWorkDir.empty()) {
-            params += L"-d \"" + effectiveWorkDir + L"\"";
+            params = L"-d \"" + effectiveWorkDir + L"\"";
         }
-        if (!customCommand.empty()) {
-            if (!params.empty()) params += L" ";
-            params += L"cmd.exe " + cmdSwitch + L" " + customCommand;
+        if (!params.empty()) {
+            params += L" ";
+        }
+        params += L"\"" + shell.path + L"\"";
+        if (!shellArgs.empty()) {
+            params += L" " + shellArgs;
         }
 
         hInst = ShellExecuteW(
             nullptr,
             L"runas",
             L"wt.exe",
-            params.empty() ? nullptr : params.c_str(),
+            params.c_str(),
             effectiveWorkDir.empty() ? nullptr : effectiveWorkDir.c_str(),
             SW_SHOWNORMAL
         );
     } else {
         if (outLaunchedTerminal) {
-            *outLaunchedTerminal = L"Command Prompt (Fallback RunAs)";
+            *outLaunchedTerminal = (fl.defaultShell == ShellKind::kPowerShell)
+                ? L"PowerShell (Fallback RunAs)"
+                : L"Command Prompt (Fallback RunAs)";
         }
 
-        std::wstring params;
-        if (!customCommand.empty()) {
-            params = cmdSwitch + L" " + customCommand;
-        }
-
-        std::wstring cmdPath = TerminalDetector::GetSystemCmdPath();
         hInst = ShellExecuteW(
             nullptr,
             L"runas",
-            cmdPath.c_str(),
-            params.empty() ? nullptr : params.c_str(),
+            shell.path.c_str(),
+            shellArgs.empty() ? nullptr : shellArgs.c_str(),
             effectiveWorkDir.empty() ? nullptr : effectiveWorkDir.c_str(),
             SW_SHOWNORMAL
         );

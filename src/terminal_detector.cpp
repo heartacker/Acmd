@@ -1,6 +1,6 @@
 #include "terminal_detector.h"
 #include <filesystem>
-#include <vector>
+#include <cwctype>
 #include <shlwapi.h>
 
 #pragma comment(lib, "shlwapi.lib")
@@ -49,7 +49,7 @@ bool TerminalDetector::IsWindowsTerminalAvailable(std::wstring* outPath) {
                 }
             }
         } catch (...) {
-            // 访问 WindowsApps 可能受到权限限制，忽略异常
+            // 访问 WindowsApps 可能受到权限限制,忽略异常
         }
     }
 
@@ -62,51 +62,130 @@ std::wstring TerminalDetector::GetSystemCmdPath() {
     return std::wstring(sysDir) + L"\\cmd.exe";
 }
 
+bool TerminalDetector::ResolvePowerShellPath(std::wstring* outPath, bool* outIsCore) {
+    // 1. PATH 中的 pwsh.exe (PowerShell 7+)
+    WCHAR pathBuf[MAX_PATH] = {0};
+    if (SearchPathW(nullptr, L"pwsh.exe", nullptr, MAX_PATH, pathBuf, nullptr) > 0) {
+        if (outPath) *outPath = pathBuf;
+        if (outIsCore) *outIsCore = true;
+        return true;
+    }
+
+    // 2. %ProgramFiles%\PowerShell\7\bin\pwsh.exe(机器级安装)
+    WCHAR ps7Buf[MAX_PATH] = {0};
+    if (ExpandEnvironmentStringsW(L"%ProgramFiles%\\PowerShell\\7\\bin\\pwsh.exe", ps7Buf, MAX_PATH) > 0 &&
+        PathFileExistsW(ps7Buf)) {
+        if (outPath) *outPath = ps7Buf;
+        if (outIsCore) *outIsCore = true;
+        return true;
+    }
+
+    // 3. 回退:系统自带 Windows PowerShell 5.1(任何 Windows 都有)
+    WCHAR sysDir[MAX_PATH] = {0};
+    if (GetSystemDirectoryW(sysDir, MAX_PATH) > 0) {
+        std::wstring winPs = std::wstring(sysDir) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
+        if (PathFileExistsW(winPs.c_str())) {
+            if (outPath) *outPath = winPs;
+            if (outIsCore) *outIsCore = false;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+ShellTarget TerminalDetector::ResolveShell(ShellKind shell) {
+    ShellTarget target;
+    if (shell == ShellKind::kPowerShell) {
+        if (!ResolvePowerShellPath(&target.path, &target.isPsCore)) {
+            target.path = L"powershell.exe"; // 兜底:Windows PowerShell 必然存在
+            target.isPsCore = false;
+        }
+    } else {
+        target.path = GetSystemCmdPath();
+    }
+    return target;
+}
+
+// 判断 s 是否以 token 开头且 token 后是边界(空格或结尾),忽略大小写
+static bool StartsWithSwitchToken(const std::wstring& s, const wchar_t* token) {
+    const size_t len = wcslen(token);
+    if (s.size() < len || _wcsnicmp(s.c_str(), token, len) != 0) {
+        return false;
+    }
+    return s.size() == len || iswspace(s[len]);
+}
+
+std::wstring TerminalDetector::BuildShellArgs(ShellKind shell, ExecMode execMode, const std::wstring& customCommand) {
+    if (customCommand.empty()) {
+        return L"";
+    }
+
+    if (shell == ShellKind::kPowerShell) {
+        // 用户原文已以 -Command / -File 开头时原样透传,避免重复拼接
+        if (StartsWithSwitchToken(customCommand, L"-Command") || StartsWithSwitchToken(customCommand, L"-File")) {
+            return (execMode == ExecMode::kKeepAfterRun) ? L"-NoExit " + customCommand : customCommand;
+        }
+        if (execMode == ExecMode::kKeepAfterRun) {
+            return L"-NoExit -Command " + customCommand;
+        }
+        return L"-Command " + customCommand;
+    }
+
+    // cmd:/c 执行完退出,/k 保留窗口
+    std::wstring cmdSwitch = (execMode == ExecMode::kCloseAfterRun) ? L"/c" : L"/k";
+    return cmdSwitch + L" " + customCommand;
+}
+
 std::wstring TerminalDetector::BuildCommandLine(
-    TerminalPreference preference,
+    const std::wstring& shellPath,
+    ShellKind shell,
+    TerminalHost host,
     ExecMode execMode,
     const std::wstring& customCommand,
     const std::wstring& workingDirectory,
     std::wstring* outTerminalName
 ) {
     bool useWT = false;
-
-    if (preference == TerminalPreference::kForceWT) {
+    if (host == TerminalHost::kWT) {
         useWT = true;
-    } else if (preference == TerminalPreference::kForceCMD) {
+    } else if (host == TerminalHost::kConsole) {
         useWT = false;
-    } else if (preference == TerminalPreference::kAuto) {
+    } else {
         useWT = IsWindowsTerminalAvailable();
     }
 
-    std::wstring cmdSwitch = (execMode == ExecMode::kCloseAfterRun) ? L"/c" : L"/k";
+    std::wstring shellArgs = BuildShellArgs(shell, execMode, customCommand);
+
+    std::wstring shellName;
+    if (shell == ShellKind::kPowerShell) {
+        PCWSTR base = PathFindFileNameW(shellPath.c_str());
+        shellName = (_wcsicmp(base, L"pwsh.exe") == 0) ? L"PowerShell 7 (pwsh.exe)"
+                                                       : L"Windows PowerShell (powershell.exe)";
+    } else {
+        shellName = L"Command Prompt (cmd.exe)";
+    }
+
     std::wstring cmdLine;
-
     if (useWT) {
-        if (outTerminalName) {
-            *outTerminalName = L"Windows Terminal (wt.exe)";
-        }
-
-        std::wstring wtPath = L"wt.exe";
-        cmdLine = L"\"" + wtPath + L"\"";
-
+        cmdLine = L"\"wt.exe\"";
         if (!workingDirectory.empty()) {
             cmdLine += L" -d \"" + workingDirectory + L"\"";
         }
-
-        if (!customCommand.empty()) {
-            cmdLine += L" cmd.exe " + cmdSwitch + L" " + customCommand;
+        cmdLine += L" \"" + shellPath + L"\"";
+        if (!shellArgs.empty()) {
+            cmdLine += L" " + shellArgs;
+        }
+        if (outTerminalName) {
+            *outTerminalName = L"Windows Terminal + " + shellName;
         }
     } else {
-        if (outTerminalName) {
-            *outTerminalName = L"Command Prompt (cmd.exe)";
+        cmdLine = L"\"" + shellPath + L"\"";
+        if (!shellArgs.empty()) {
+            cmdLine += L" " + shellArgs;
         }
-
-        std::wstring cmdPath = GetSystemCmdPath();
-        cmdLine = L"\"" + cmdPath + L"\"";
-
-        if (!customCommand.empty()) {
-            cmdLine += L" " + cmdSwitch + L" " + customCommand;
+        if (outTerminalName) {
+            *outTerminalName = shellName;
         }
     }
 
