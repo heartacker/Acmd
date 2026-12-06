@@ -97,14 +97,25 @@ bool TerminalDetector::ResolvePowerShellPath(std::wstring* outPath, bool* outIsC
 ShellTarget TerminalDetector::ResolveShell(ShellKind shell) {
     ShellTarget target;
     if (shell == ShellKind::kPowerShell) {
-        if (!ResolvePowerShellPath(&target.path, &target.isPsCore)) {
-            target.path = L"powershell.exe"; // 兜底:Windows PowerShell 必然存在
-            target.isPsCore = false;
+        if (ResolvePowerShellPath(&target.path, &target.isPsCore)) {
+            target.kind = ShellKind::kPowerShell;
+            return target;
         }
-    } else {
+        // pwsh 与 powershell 均不可用:最终回退系统 cmd.exe(任何 Windows 都存在)
         target.path = GetSystemCmdPath();
+        target.isPsCore = false;
+        target.kind = ShellKind::kCmd;
+        return target;
     }
+    target.path = GetSystemCmdPath();
+    target.isPsCore = false;
+    target.kind = ShellKind::kCmd;
     return target;
+}
+
+ShellKind TerminalDetector::ShellKindFromPath(const std::wstring& path) {
+    PCWSTR base = PathFindFileNameW(path.c_str());
+    return (_wcsicmp(base, L"cmd.exe") == 0) ? ShellKind::kCmd : ShellKind::kPowerShell;
 }
 
 // 判断 s 是否以 token 开头且 token 后是边界(空格或结尾),忽略大小写

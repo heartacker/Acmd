@@ -115,10 +115,9 @@ bool Client::LaunchFallback(
     const std::wstring& workingDirectory,
     std::wstring* outLaunchedTerminal
 ) {
-    const FlavorInfo& fl = GetFlavorInfo(flavor);
-
-    ShellTarget shell = TerminalDetector::ResolveShell(fl.defaultShell);
-    std::wstring shellArgs = TerminalDetector::BuildShellArgs(fl.defaultShell, execMode, customCommand);
+    // 按形态解析 shell(含 pwsh → powershell → cmd 回退链),参数按实际生效种类构建
+    ShellTarget shell = TerminalDetector::ResolveShell(GetFlavorInfo(flavor).defaultShell);
+    std::wstring shellArgs = TerminalDetector::BuildShellArgs(shell.kind, execMode, customCommand);
 
     std::wstring effectiveWorkDir = workingDirectory;
     if (effectiveWorkDir.empty()) {
@@ -159,7 +158,7 @@ bool Client::LaunchFallback(
         );
     } else {
         if (outLaunchedTerminal) {
-            *outLaunchedTerminal = (fl.defaultShell == ShellKind::kPowerShell)
+            *outLaunchedTerminal = (shell.kind == ShellKind::kPowerShell)
                 ? L"PowerShell (Fallback RunAs)"
                 : L"Command Prompt (Fallback RunAs)";
         }

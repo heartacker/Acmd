@@ -942,13 +942,15 @@ bool Service::LaunchElevatedWithToken(
     CreateEnvironmentBlock(&pEnv, hPrimaryToken, FALSE);
 
     // 5. shell 路径:客户端在用户会话解析的完整路径优先(能看到用户级 pwsh),
-    //    无效时在本服务上下文重新解析
+    //    无效时在本服务上下文重新解析(含 pwsh → powershell → cmd 回退链)
     const FlavorInfo& fl = GetFlavorInfo(g_flavor);
-    ShellKind shell = fl.defaultShell;
     std::wstring shellPath = shellPathOverride;
     if (shellPath.empty() || shellPath.find(L'\\') == std::wstring::npos || !PathFileExistsW(shellPath.c_str())) {
-        shellPath = TerminalDetector::ResolveShell(shell).path;
+        shellPath = TerminalDetector::ResolveShell(fl.defaultShell).path;
     }
+    // 实际生效的 shell 种类按最终路径推断:PowerShell 家族全部缺失而回退 cmd.exe 时,
+    // 参数与提示名必须同步切换为 cmd 语义(/c /k 而不是 -Command/-NoExit)
+    ShellKind shell = TerminalDetector::ShellKindFromPath(shellPath);
 
     // 6. 命令行与交互桌面
     STARTUPINFOW si = { sizeof(si) };

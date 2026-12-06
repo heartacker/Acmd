@@ -20,7 +20,7 @@
    - 可同时安装;卸载/启停其中一个不影响另一个。
 3. **智能检测与无缝兼容**:
    - 终端宿主:优先 **Windows Terminal (`wt.exe`)**,未安装自动回退普通控制台窗口;`--wt` / `--console` 可强制。
-   - PowerShell:优先 **pwsh.exe (PowerShell 7+)**,未安装自动回退系统自带 **powershell.exe**。
+   - PowerShell:优先 **pwsh.exe (PowerShell 7+)**,未安装自动回退系统自带 **powershell.exe**,两者均不可用时最终回退 **cmd.exe**。
 4. **工作目录智能继承**:
    - 在任意目录下执行 `acmd` / `apwsh`,打开的管理员终端自动定位在**当前工作目录**。
 5. **符合各自 shell 的命令习惯**:
@@ -101,7 +101,7 @@
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `apwsh` | 在当前目录秒开管理员 PowerShell(优先 pwsh.exe,回退 powershell.exe) |
+| `apwsh` | 在当前目录秒开管理员 PowerShell(shell 顺序:pwsh.exe → powershell.exe → cmd.exe) |
 | `apwsh --wt` / `apwsh --console` | 强制 Windows Terminal / 普通控制台窗口 |
 | `apwsh -c <命令>` / `apwsh -Command <命令>` | **pwsh -Command 语义**:执行命令后退出 |
 | `apwsh -k <命令>` / `apwsh -NoExit <命令>` | **pwsh -NoExit 语义**:执行命令后保留窗口 |
@@ -218,6 +218,6 @@ ACMD/
 - **`acmd --cmd` 的行为和旧版本不一样了?**
   旧版本 `--cmd` 表示"强制用 cmd 而不是 Windows Terminal";新版本中 shell 种类(`--cmd`/`--pwsh`)与终端宿主(`--wt`/`--console`)是两个正交开关,旧的"不要 WT"语义现在用 `--console` 表达。
 - **没有安装 PowerShell 7 会怎样?**
-  apwsh 自动回退到系统自带的 Windows PowerShell 5.1(`powershell.exe`),任何 Windows 都可用。
+  apwsh 自动回退到系统自带的 Windows PowerShell 5.1(`powershell.exe`),任何 Windows 都可用;若连 Windows PowerShell 也缺失(极端精简系统),最终回退 `cmd.exe`,命令开关语义自动切换为 cmd 习惯(`/c` `/k`)。
 - **卸载会删除另一个形态吗?**
   不会。`acmd --uninstall` 只删除 `ACMDService`,`apwsh --uninstall` 只删除 `APWSHService`,两者完全独立。NSIS 控制面板卸载则会同时清理两个形态。

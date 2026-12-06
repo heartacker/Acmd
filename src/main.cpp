@@ -69,6 +69,7 @@ static std::wstring BuildHelpText(AppFlavor flavor) {
             L"APWSH (Admin PowerShell) - 免 UAC 秒开管理员 PowerShell 终端\n\n"
             L"用法:\n"
             L"  apwsh.exe                        在当前目录秒开管理员 PowerShell\n"
+            L"                                   (shell 顺序:pwsh → powershell → cmd 自动回退)\n"
             L"  apwsh.exe --wt                   强制用 Windows Terminal 打开\n"
             L"  apwsh.exe --console              强制用普通控制台窗口打开\n"
             L"  apwsh.exe -c <命令>              执行命令后退出 (pwsh -Command 语义)\n"

@@ -19,7 +19,7 @@ enum class AppFlavor : DWORD {
 // 目标 shell 种类(构建最终命令行时使用)
 enum class ShellKind : DWORD {
     kCmd = 0,        // cmd.exe
-    kPowerShell = 1, // pwsh.exe(优先)/ powershell.exe(回退)
+    kPowerShell = 1, // pwsh.exe(优先)→ powershell.exe(回退)→ 均不可用时最终回退 cmd.exe
 };
 
 // 单一形态的全部身份信息

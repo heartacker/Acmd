@@ -9,7 +9,8 @@ namespace ACMD {
 // 解析出的目标 shell
 struct ShellTarget {
     std::wstring path;
-    bool isPsCore = false; // 仅 PowerShell 形态有意义:true = pwsh.exe (PS7+)
+    bool isPsCore = false;          // 仅 PowerShell 家族有意义:true = pwsh.exe (PS7+)
+    ShellKind kind = ShellKind::kCmd; // 实际生效的 shell 种类(回退后可能与请求不同)
 };
 
 class TerminalDetector {
@@ -23,8 +24,13 @@ public:
     // 解析 PowerShell:优先 pwsh.exe (PS7+,PATH → Program Files),回退系统自带 powershell.exe
     static bool ResolvePowerShellPath(std::wstring* outPath, bool* outIsCore);
 
-    // 按形态解析默认 shell
+    // 按形态解析默认 shell:PowerShell 家族全部不可用时最终回退系统 cmd.exe,
+    // 此时 ShellTarget::kind 为 kCmd(参数须按 cmd 语义构建)
     static ShellTarget ResolveShell(ShellKind shell);
+
+    // 按可执行文件完整路径推断实际 shell 种类(cmd.exe → kCmd,其余视为 PowerShell 家族)。
+    // 服务端收到客户端解析的路径后用它确定参数语义,保证回退后行为一致。
+    static ShellKind ShellKindFromPath(const std::wstring& path);
 
     // 构建 shell 参数段(cmd 的 /c /k;pwsh 的 -Command / -NoExit),不含宿主与路径。
     // pwsh 原文若已以 -Command / -File 开头则原样透传,避免重复拼接。
