@@ -50,7 +50,9 @@
    - 服务二进制永远部署在 `%ProgramFiles%` 下的固定目录(普通用户不可写);更新时对旧服务注册的任意路径**只读**用于版本比较,绝不向其写入,杜绝服务二进制劫持。
 5. **PATH 去重**:
    - 安装时按 `;` 拆分逐项精确比较后再追加,避免子串误判导致的 PATH 污染。
-6. **关于 `--install` 的自动提权(如实说明)**:
+6. **零 UAC 自我更新通道(协议 v3)**:`--install / --update / --uninstall / --start / --stop` 在未提权时,优先请求本形态服务以管理员权限重启调用方自身的 exe(目标路径由服务端从管道客户端进程解析,不信任请求内数据),全程无弹窗;服务端为旧版本或不可用时自动回退 ICMLuaUtil / runas。信任边界与既有终端提权一致:仅同一用户(或 LocalSystem)的进程可发起。
+7. **RDP 会话支持**:会话解析以管道客户端所在会话优先,其次物理控制台,最后枚举 Active 会话——远程桌面与本地控制台同样可用(旧版仅认物理控制台,RDP 下会因 ERROR_NO_TOKEN 降级弹 UAC)。
+8. **关于 `--install` 的自动提权(如实说明)**:
    - 安装服务本身需要管理员权限。`--install` 会优先通过 `ICMLuaUtil` COM 接口自动提权——**它只是让"管理员组成员"免去一次 UAC 确认弹窗**;标准用户账户仍会弹出凭据窗口,必须输入管理员密码才能继续。
    - 它**不能**让标准用户绕过管理员凭据获得提权。
 7. **已知权衡(诚实声明)**:
@@ -66,6 +68,7 @@
 - **命令行安装**(推荐):
   ```cmd
   acmd.exe --install          # 安装 ACMD 形态 → C:\Program Files\ACMD + ACMDService
+  acmd.exe --update           # 同 --install:零 UAC 自我更新(优先经服务中继提权重启自身)
   apwsh.exe --install         # 安装 APWSH 形态 → C:\Program Files\APWSH + APWSHService
   acmd.exe --install --pwsh   # 同上(用 acmd 安装 apwsh 形态)
   ```
@@ -131,8 +134,8 @@ sequenceDiagram
     User->>Client: 双击运行或命令行调用 acmd
     Client->>Service: 连接命名管道 \\.\pipe\ACMD_Elevation_Pipe<br/>(发送终端偏好、shell 路径、工作目录、自定义命令)
     Note over Service: ① 协议强校验 (structSize + version)<br/>② 调用者身份校验 (客户端用户 SID == 会话用户 SID)
-    Service->>Windows: WTSGetActiveConsoleSessionId() (获取目标桌面 Session)
-    Service->>Windows: WTSQueryUserToken() (查询当前登录用户 Token)
+    Service->>Windows: 解析请求方所在会话 (管道客户端会话优先,RDP/控制台通吃)
+    Service->>Windows: WTSQueryUserToken() (查询该会话登录用户 Token)
     Service->>Windows: GetTokenInformation(TokenLinkedToken) (提取锁存的管理员提权 Token)
     Service->>Windows: DuplicateTokenEx() + SetTokenInformation() (生成 Primary Token)
     Service->>Windows: CreateEnvironmentBlock() (载入当前用户环境变量)

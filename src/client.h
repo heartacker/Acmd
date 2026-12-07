@@ -18,6 +18,11 @@ public:
         std::wstring* outLaunchedTerminal = nullptr
     );
 
+    // 零 UAC 自我更新:请求本形态服务以管理员权限重启调用方自身 exe 并附加参数。
+    // 用于 --install/--uninstall/--start/--stop 的免弹窗提权(协议 v3 自我提权通道);
+    // 服务端为旧版本或不可用时应回退 ICMLuaUtil / runas。
+    static bool ElevateSelfViaService(AppFlavor flavor, const std::wstring& arguments);
+
 private:
     // 通过本形态的命名管道向后台服务发送提权启动请求
     static bool LaunchViaPipe(

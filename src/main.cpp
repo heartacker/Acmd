@@ -79,7 +79,7 @@ static std::wstring BuildHelpText(AppFlavor flavor) {
             L"  apwsh.exe -File <脚本> [参数]    以管理员运行脚本后退出\n"
             L"  apwsh.exe --cmd                  本次切换为 CMD 形态 (等同 acmd)\n\n"
             L"服务管理:\n"
-            L"  apwsh.exe --install              安装并注册 APWSH 后台服务\n"
+            L"  apwsh.exe --install / --update   安装或更新 APWSH 后台服务(零 UAC 自我更新)\n"
             L"  apwsh.exe --uninstall            停止并卸载 APWSH 后台服务\n"
             L"  apwsh.exe --start / --stop       启动 / 停止后台服务\n"
             L"  apwsh.exe --install --cmd        安装为 acmd (CMD 形态,相互独立)";
@@ -96,7 +96,7 @@ static std::wstring BuildHelpText(AppFlavor flavor) {
         L"  acmd.exe -c/-k <命令>    等同于 /c /k\n"
         L"  acmd.exe --pwsh          本次切换为 PowerShell 形态 (等同 apwsh)\n\n"
         L"服务管理:\n"
-        L"  acmd.exe --install       安装并注册 ACMD 后台服务\n"
+        L"  acmd.exe --install / --update  安装或更新 ACMD 后台服务(零 UAC 自我更新)\n"
         L"  acmd.exe --uninstall     停止并卸载 ACMD 后台服务\n"
         L"  acmd.exe --start / --stop\n"
         L"  acmd.exe --install --pwsh    安装为 apwsh (PowerShell 形态,相互独立)";
@@ -203,7 +203,8 @@ int WINAPI wWinMain(
         } else if (arg == L"--console" || arg == L"--no-wt") {
             terminalHost = TerminalHost::kConsole;
         } else if (verb.empty()) {
-            if (arg == L"-install" || arg == L"--install" || arg == L"/install") {
+            if (arg == L"-install" || arg == L"--install" || arg == L"/install" ||
+                arg == L"--update" || arg == L"-update" || arg == L"/update") {
                 verb = L"install";
             } else if (arg == L"-uninstall" || arg == L"--uninstall" || arg == L"/uninstall") {
                 verb = L"uninstall";
@@ -224,6 +225,10 @@ int WINAPI wWinMain(
     // 3. 服务管理动词:--cmd/--pwsh 决定操作哪个形态的独立服务
     if (verb == L"install") {
         if (!UACBypass::IsElevated()) {
+            // 优先走本形态服务的自我提权通道(零 UAC),失败再回退 ICMLuaUtil/runas
+            if (Client::ElevateSelfViaService(flavor, GetFlavorFlag(flavor) + L" --install")) {
+                return 0;
+            }
             if (UACBypass::ElevateAndRelaunch(GetFlavorFlag(flavor) + L" --install")) {
                 return 0;
             }
@@ -233,6 +238,10 @@ int WINAPI wWinMain(
 
     if (verb == L"uninstall") {
         if (!UACBypass::IsElevated()) {
+            // 优先走本形态服务的自我提权通道(零 UAC),失败再回退 ICMLuaUtil/runas
+            if (Client::ElevateSelfViaService(flavor, GetFlavorFlag(flavor) + L" --uninstall")) {
+                return 0;
+            }
             if (UACBypass::ElevateAndRelaunch(GetFlavorFlag(flavor) + L" --uninstall")) {
                 return 0;
             }
@@ -248,6 +257,10 @@ int WINAPI wWinMain(
 
     if (verb == L"start") {
         if (!UACBypass::IsElevated()) {
+            // 优先走本形态服务的自我提权通道(零 UAC),失败再回退 ICMLuaUtil/runas
+            if (Client::ElevateSelfViaService(flavor, GetFlavorFlag(flavor) + L" --start")) {
+                return 0;
+            }
             if (UACBypass::ElevateAndRelaunch(GetFlavorFlag(flavor) + L" --start")) {
                 return 0;
             }
@@ -258,6 +271,10 @@ int WINAPI wWinMain(
 
     if (verb == L"stop") {
         if (!UACBypass::IsElevated()) {
+            // 优先走本形态服务的自我提权通道(零 UAC),失败再回退 ICMLuaUtil/runas
+            if (Client::ElevateSelfViaService(flavor, GetFlavorFlag(flavor) + L" --stop")) {
+                return 0;
+            }
             if (UACBypass::ElevateAndRelaunch(GetFlavorFlag(flavor) + L" --stop")) {
                 return 0;
             }

@@ -66,7 +66,7 @@ bool Client::LaunchViaPipe(
 
     LaunchRequest req = {0};
     req.structSize = sizeof(req);
-    req.protocolVersion = kProtocolVersion;
+    req.protocolVersion = kTerminalProtocolVersion;
     req.terminalHost = terminalHost;
     req.execMode = execMode;
 
@@ -174,6 +174,52 @@ bool Client::LaunchFallback(
     }
 
     return (reinterpret_cast<INT_PTR>(hInst) > 32);
+}
+
+
+// 零 UAC 自我更新:请求本形态服务以管理员权限重启自身(协议 v3 自我提权通道)。
+// 仅 v3 及以上服务端支持;旧服务端按版本不匹配拒绝,调用方应回退 ICMLuaUtil/runas。
+bool Client::ElevateSelfViaService(AppFlavor flavor, const std::wstring& arguments) {
+    const FlavorInfo& fl = GetFlavorInfo(flavor);
+
+    // 服务管理流程可以稍等:给管道 2 秒的就绪窗口
+    if (!WaitNamedPipeW(fl.pipeName, 2000)) {
+        return false;
+    }
+
+    HANDLE hPipe = CreateFileW(
+        fl.pipeName,
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        nullptr,
+        OPEN_EXISTING,
+        0,
+        nullptr
+    );
+
+    if (hPipe == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    LaunchRequest req = {0};
+    req.structSize = sizeof(req);
+    req.protocolVersion = kProtocolVersion;
+    req.terminalHost = TerminalHost::kConsole;
+    req.execMode = ExecMode::kSelfElevate;
+    wcsncpy_s(req.customCommand, arguments.c_str(), _TRUNCATE);
+
+    DWORD bytesWritten = 0;
+    if (!WriteFile(hPipe, &req, sizeof(req), &bytesWritten, nullptr) || bytesWritten != sizeof(req)) {
+        CloseHandle(hPipe);
+        return false;
+    }
+
+    LaunchResponse resp = {0};
+    DWORD bytesRead = 0;
+    BOOL readOk = ReadFile(hPipe, &resp, sizeof(resp), &bytesRead, nullptr);
+    CloseHandle(hPipe);
+
+    return readOk && bytesRead == sizeof(resp) && resp.structSize == sizeof(resp) && resp.success;
 }
 
 } // namespace ACMD

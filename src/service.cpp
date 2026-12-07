@@ -716,6 +716,126 @@ void Service::PipeServerLoop() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 进程创建辅助:Linked Token → Primary Token → 绑定目标会话 → CreateProcessAsUserW
+// (终端提权启动与自我提权重启共用同一套 Token 机制)
+// ---------------------------------------------------------------------------
+
+static bool CreateProcessInSession(
+    HANDLE hUserToken,
+    DWORD sessionId,
+    const std::wstring& cmdLine,
+    const std::wstring& workingDirectory,
+    DWORD* outErrorCode
+) {
+    // 1. 提取 Linked Token(拆分提权的管理员 Token);无拆分 Token(禁用 UAC 或本就是管理员)时直接用原 Token
+    TOKEN_LINKED_TOKEN linkedToken = {0};
+    DWORD retLen = 0;
+    HANDLE hTargetToken = nullptr;
+    if (GetTokenInformation(hUserToken, TokenLinkedToken, &linkedToken, sizeof(linkedToken), &retLen) && linkedToken.LinkedToken) {
+        hTargetToken = linkedToken.LinkedToken;
+    } else {
+        hTargetToken = hUserToken;
+    }
+
+    // 2. 复制为 Primary Token
+    HANDLE hPrimaryToken = nullptr;
+    if (!DuplicateTokenEx(hTargetToken, TOKEN_ALL_ACCESS, nullptr, SecurityImpersonation, TokenPrimary, &hPrimaryToken)) {
+        if (outErrorCode) *outErrorCode = GetLastError();
+        if (hTargetToken != hUserToken) CloseHandle(hTargetToken);
+        return false;
+    }
+    if (hTargetToken != hUserToken) {
+        CloseHandle(hTargetToken);
+    }
+
+    // 3. 绑定目标桌面会话
+    SetTokenInformation(hPrimaryToken, TokenSessionId, &sessionId, sizeof(sessionId));
+
+    // 4. 创建对应用户环境块
+    LPVOID pEnv = nullptr;
+    CreateEnvironmentBlock(&pEnv, hPrimaryToken, FALSE);
+
+    // 5. 交互桌面 + CreateProcessAsUserW 零 UAC 拉起
+    STARTUPINFOW si = { sizeof(si) };
+    si.lpDesktop = const_cast<LPWSTR>(L"WinSta0\\Default");
+
+    std::vector<WCHAR> cmdLineBuf(cmdLine.begin(), cmdLine.end());
+    cmdLineBuf.push_back(L'\0');
+    LPCWSTR pWorkDir = workingDirectory.empty() ? nullptr : workingDirectory.c_str();
+
+    PROCESS_INFORMATION pi = {0};
+    BOOL created = CreateProcessAsUserW(
+        hPrimaryToken,
+        nullptr,
+        cmdLineBuf.data(),
+        nullptr,
+        nullptr,
+        FALSE,
+        NORMAL_PRIORITY_CLASS | CREATE_UNICODE_ENVIRONMENT,
+        pEnv,
+        pWorkDir,
+        &si,
+        &pi
+    );
+
+    if (!created) {
+        if (outErrorCode) *outErrorCode = GetLastError();
+    } else {
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        if (outErrorCode) *outErrorCode = ERROR_SUCCESS;
+    }
+
+    if (pEnv) {
+        DestroyEnvironmentBlock(pEnv);
+    }
+    CloseHandle(hPrimaryToken);
+    return created != FALSE;
+}
+
+// 自我提权通道(零 UAC 自我更新):以管理员权限重启管道客户端自身的 exe。
+// 目标 exe 路径由服务端从客户端进程解析,绝不信任请求内携带的任何路径数据。
+static bool RelaunchClientElevated(
+    HANDLE hPipe,
+    HANDLE hUserToken,
+    DWORD sessionId,
+    const std::wstring& arguments,
+    std::wstring* outLaunchedExe,
+    DWORD* outErrorCode
+) {
+    ULONG clientPid = 0;
+    if (!GetNamedPipeClientProcessId(hPipe, &clientPid) || clientPid == 0) {
+        if (outErrorCode) *outErrorCode = ERROR_ACCESS_DENIED;
+        return false;
+    }
+
+    HANDLE hClientProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)clientPid);
+    if (!hClientProc) {
+        if (outErrorCode) *outErrorCode = GetLastError();
+        return false;
+    }
+
+    WCHAR clientExe[MAX_PATH] = {0};
+    DWORD exeLen = MAX_PATH;
+    BOOL ok = QueryFullProcessImageNameW(hClientProc, 0, clientExe, &exeLen);
+    CloseHandle(hClientProc);
+    if (!ok) {
+        if (outErrorCode) *outErrorCode = GetLastError();
+        return false;
+    }
+
+    std::wstring cmdLine = L"\"" + std::wstring(clientExe) + L"\"";
+    if (!arguments.empty()) {
+        cmdLine += L" " + arguments;
+    }
+    if (outLaunchedExe) {
+        *outLaunchedExe = clientExe;
+    }
+
+    return CreateProcessInSession(hUserToken, sessionId, cmdLine, std::wstring(), outErrorCode);
+}
+
 void Service::HandlePipeConnection(HANDLE hPipe) {
     LaunchRequest req = {0};
     DWORD bytesRead = 0;
@@ -725,11 +845,13 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
         return;
     }
 
-    // 1. 解析目标桌面会话与其用户 Token
+    // 1. 解析目标桌面会话与其用户 Token(优先管道客户端所在会话,RDP 与物理控制台通吃)
+    ULONG clientPid = 0;
+    GetNamedPipeClientProcessId(hPipe, &clientPid);
     DWORD sessionId = 0;
     HANDLE hUserToken = nullptr;
     DWORD resolveError = 0;
-    if (!ResolveActiveSessionUserToken(&sessionId, &hUserToken, &resolveError)) {
+    if (!ResolveActiveSessionUserToken(&sessionId, &hUserToken, &resolveError, clientPid)) {
         WriteErrorResponse(hPipe, resolveError ? resolveError : ERROR_NO_TOKEN);
         return;
     }
@@ -746,12 +868,23 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
     LaunchResponse resp = {0};
     resp.structSize = sizeof(resp);
 
-    // 3. 协议强校验:结构大小或版本不匹配一律拒绝执行
-    if (req.structSize != sizeof(LaunchRequest) || req.protocolVersion != kProtocolVersion) {
+    // 3. 协议强校验:结构大小必须匹配;版本接受 v2(终端启动)与 v3(自我提权)。
+    //    自我提权模式仅在 v3 请求上放行(v2 客户端不可能合法携带该值)。
+    bool selfElevate = (req.execMode == ExecMode::kSelfElevate);
+    bool versionOk = (req.protocolVersion == kTerminalProtocolVersion || req.protocolVersion == kProtocolVersion);
+    if (req.structSize != sizeof(LaunchRequest) || !versionOk ||
+        (selfElevate && req.protocolVersion != kProtocolVersion)) {
         resp.success = FALSE;
         resp.errorCode = ERROR_INVALID_PARAMETER;
+    } else if (selfElevate) {
+        // 4a. 自我提权通道(零 UAC 自我更新):以管理员权限重启调用方自身的 exe
+        std::wstring launchedExe;
+        DWORD errCode = 0;
+        resp.success = RelaunchClientElevated(hPipe, hUserToken, sessionId, req.customCommand, &launchedExe, &errCode);
+        resp.errorCode = errCode;
+        wcsncpy_s(resp.launchedTerminal, launchedExe.c_str(), _TRUNCATE);
     } else {
-        // 4. 执行提权启动
+        // 4b. 终端提权启动
         std::wstring customCmd = req.customCommand;
         std::wstring workDir = req.workingDirectory;
         std::wstring shellPath = req.shellPath;
@@ -838,38 +971,53 @@ bool Service::PipeSyncTransfer(HANDLE hPipe, bool isRead, void* buffer, DWORD si
 // 会话 / 身份解析
 // ---------------------------------------------------------------------------
 
-bool Service::ResolveActiveSessionUserToken(DWORD* outSessionId, HANDLE* outToken, DWORD* outError) {
-    // 1. 获取活跃交互式控制台会话 ID
-    DWORD sessionId = WTSGetActiveConsoleSessionId();
-    if (sessionId == 0xFFFFFFFF) {
-        WTS_SESSION_INFOW* pSessions = nullptr;
-        DWORD sessionCount = 0;
-        if (WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &pSessions, &sessionCount)) {
-            for (DWORD i = 0; i < sessionCount; i++) {
-                if (pSessions[i].State == WTSActive) {
-                    sessionId = pSessions[i].SessionId;
-                    break;
-                }
+bool Service::ResolveActiveSessionUserToken(DWORD* outSessionId, HANDLE* outToken, DWORD* outError, ULONG clientPid) {
+    // 0. 优先:管道客户端进程所在会话 —— 终端/提权进程应出现在请求者所在的会话。
+    //    这让 RDP 会话与物理控制台会话同样工作(控制台无登录用户时
+    //    WTSQueryUserToken 会失败,正是旧版在 RDP 场景下 NO_TOKEN 的根因)。
+    if (clientPid != 0) {
+        DWORD clientSession = 0;
+        if (ProcessIdToSessionId((DWORD)clientPid, &clientSession) && clientSession != 0) {
+            HANDLE hUserToken = nullptr;
+            if (WTSQueryUserToken(clientSession, &hUserToken)) {
+                *outSessionId = clientSession;
+                *outToken = hUserToken;
+                return true;
             }
-            WTSFreeMemory(pSessions);
         }
     }
 
-    if (sessionId == 0xFFFFFFFF) {
-        if (outError) *outError = ERROR_NO_TOKEN;
-        return false;
+    // 1. 回退:物理控制台会话
+    DWORD sessionId = WTSGetActiveConsoleSessionId();
+    if (sessionId != 0xFFFFFFFF) {
+        HANDLE hUserToken = nullptr;
+        if (WTSQueryUserToken(sessionId, &hUserToken)) {
+            *outSessionId = sessionId;
+            *outToken = hUserToken;
+            return true;
+        }
     }
 
-    // 2. 查询该会话的用户主 Token
-    HANDLE hUserToken = nullptr;
-    if (!WTSQueryUserToken(sessionId, &hUserToken)) {
-        if (outError) *outError = GetLastError();
-        return false;
+    // 2. 回退:枚举所有会话,取任意有登录用户的 Active 会话
+    WTS_SESSION_INFOW* pSessions = nullptr;
+    DWORD sessionCount = 0;
+    if (WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &pSessions, &sessionCount)) {
+        for (DWORD i = 0; i < sessionCount; i++) {
+            if (pSessions[i].State == WTSActive) {
+                HANDLE hUserToken = nullptr;
+                if (WTSQueryUserToken(pSessions[i].SessionId, &hUserToken)) {
+                    *outSessionId = pSessions[i].SessionId;
+                    *outToken = hUserToken;
+                    WTSFreeMemory(pSessions);
+                    return true;
+                }
+            }
+        }
+        WTSFreeMemory(pSessions);
     }
 
-    *outSessionId = sessionId;
-    *outToken = hUserToken;
-    return true;
+    if (outError) *outError = ERROR_NO_TOKEN;
+    return false;
 }
 
 bool Service::GetTokenUserSid(HANDLE hToken, PSID* outSid) {
@@ -955,36 +1103,6 @@ bool Service::LaunchElevatedWithToken(
     std::wstring* outLaunchedTerminal,
     DWORD* outErrorCode
 ) {
-    // 1. 提取 Linked Token(拆分提权的管理员 Token)
-    TOKEN_LINKED_TOKEN linkedToken = {0};
-    DWORD retLen = 0;
-    HANDLE hTargetToken = nullptr;
-
-    if (GetTokenInformation(hUserToken, TokenLinkedToken, &linkedToken, sizeof(linkedToken), &retLen) && linkedToken.LinkedToken) {
-        hTargetToken = linkedToken.LinkedToken;
-    } else {
-        // 无拆分 Token(禁用 UAC 或本就是管理员):直接用原 Token
-        hTargetToken = hUserToken;
-    }
-
-    // 2. 复制为 Primary Token
-    HANDLE hPrimaryToken = nullptr;
-    if (!DuplicateTokenEx(hTargetToken, TOKEN_ALL_ACCESS, nullptr, SecurityImpersonation, TokenPrimary, &hPrimaryToken)) {
-        if (outErrorCode) *outErrorCode = GetLastError();
-        if (hTargetToken != hUserToken) CloseHandle(hTargetToken);
-        return false;
-    }
-    if (hTargetToken != hUserToken) {
-        CloseHandle(hTargetToken);
-    }
-
-    // 3. 绑定目标桌面会话
-    SetTokenInformation(hPrimaryToken, TokenSessionId, &sessionId, sizeof(sessionId));
-
-    // 4. 创建对应用户环境块
-    LPVOID pEnv = nullptr;
-    CreateEnvironmentBlock(&pEnv, hPrimaryToken, FALSE);
-
     // 5. shell 路径:客户端在用户会话解析的完整路径优先(能看到用户级 pwsh),
     //    无效时在本服务上下文重新解析(含 pwsh → powershell → cmd 回退链)
     const FlavorInfo& fl = GetFlavorInfo(g_flavor);
@@ -996,9 +1114,7 @@ bool Service::LaunchElevatedWithToken(
     // 参数与提示名必须同步切换为 cmd 语义(/c /k 而不是 -Command/-NoExit)
     ShellKind shell = TerminalDetector::ShellKindFromPath(shellPath);
 
-    // 6. 命令行与交互桌面
-    STARTUPINFOW si = { sizeof(si) };
-    si.lpDesktop = const_cast<LPWSTR>(L"WinSta0\\Default");
+    // 命令行构建(桌面/Token 机制统一由 CreateProcessInSession 处理)
 
     std::wstring terminalName;
     std::wstring cmdLine = TerminalDetector::BuildCommandLine(
@@ -1015,41 +1131,8 @@ bool Service::LaunchElevatedWithToken(
         *outLaunchedTerminal = terminalName;
     }
 
-    // 7. CreateProcessAsUserW 零 UAC 拉起
-    PROCESS_INFORMATION pi = {0};
-    std::vector<WCHAR> cmdLineBuf(cmdLine.begin(), cmdLine.end());
-    cmdLineBuf.push_back(L'\0');
-
-    LPCWSTR pWorkDir = workingDirectory.empty() ? nullptr : workingDirectory.c_str();
-
-    BOOL created = CreateProcessAsUserW(
-        hPrimaryToken,
-        nullptr,
-        cmdLineBuf.data(),
-        nullptr,
-        nullptr,
-        FALSE,
-        NORMAL_PRIORITY_CLASS | CREATE_UNICODE_ENVIRONMENT,
-        pEnv,
-        pWorkDir,
-        &si,
-        &pi
-    );
-
-    if (!created) {
-        if (outErrorCode) *outErrorCode = GetLastError();
-    } else {
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-        if (outErrorCode) *outErrorCode = ERROR_SUCCESS;
-    }
-
-    if (pEnv) {
-        DestroyEnvironmentBlock(pEnv);
-    }
-    CloseHandle(hPrimaryToken);
-
-    return created != FALSE;
+    // Linked Token → Primary Token → 绑定会话 → CreateProcessAsUserW 零 UAC 拉起
+    return CreateProcessInSession(hUserToken, sessionId, cmdLine, workingDirectory, outErrorCode);
 }
 
 } // namespace ACMD

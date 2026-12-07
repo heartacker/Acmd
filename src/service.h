@@ -55,8 +55,10 @@ private:
         HANDLE hPipe, bool isRead, void* buffer,
         DWORD size, DWORD timeoutMs, DWORD* transferred);
 
-    // 解析活跃交互会话及其用户主 Token(调用方负责 CloseHandle)
-    static bool ResolveActiveSessionUserToken(DWORD* outSessionId, HANDLE* outToken, DWORD* outError);
+    // 解析目标交互会话及其用户主 Token(调用方负责 CloseHandle)。
+    // 优先管道客户端进程所在会话(RDP 与物理控制台同样工作),其次物理控制台,
+    // 最后回退枚举任意 Active 会话。clientPid 为 0 时跳过客户端会话解析。
+    static bool ResolveActiveSessionUserToken(DWORD* outSessionId, HANDLE* outToken, DWORD* outError, ULONG clientPid = 0);
 
     // 取 Token 的用户 SID(LocalAlloc,调用方负责 LocalFree)
     static bool GetTokenUserSid(HANDLE hToken, PSID* outSid);
