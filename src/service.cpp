@@ -71,6 +71,48 @@ static void CreateDesktopShortcut(const FlavorInfo& fl, const std::wstring& exeP
     }
 }
 
+// 在开始菜单创建快捷方式(公共 + 当前用户),与桌面快捷方式成对出现
+static void CreateStartMenuShortcut(const FlavorInfo& fl, const std::wstring& exePath) {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool coInit = SUCCEEDED(hr);
+
+    IShellLinkW* psl = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (LPVOID*)&psl))) {
+        std::wstring desc = std::wstring(fl.productName) + L" - 免 UAC 秒开管理员终端";
+        psl->SetPath(exePath.c_str());
+        psl->SetDescription(desc.c_str());
+        psl->SetIconLocation(exePath.c_str(), 0);
+
+        IPersistFile* ppf = nullptr;
+        if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, (LPVOID*)&ppf))) {
+            // 1. 公共开始菜单(所有用户可见): Programs\<ProductName>\<ShortcutName>
+            WCHAR commonPrograms[MAX_PATH] = {0};
+            if (SHGetFolderPathW(nullptr, CSIDL_COMMON_PROGRAMS, nullptr, SHGFP_TYPE_CURRENT, commonPrograms) == S_OK) {
+                std::wstring dir = std::wstring(commonPrograms) + L"\\" + fl.productName;
+                std::filesystem::create_directories(dir);
+                std::wstring linkPath = dir + L"\\" + fl.shortcutName;
+                ppf->Save(linkPath.c_str(), TRUE);
+            }
+
+            // 2. 当前用户开始菜单: Programs\<ProductName>\<ShortcutName>
+            WCHAR userPrograms[MAX_PATH] = {0};
+            if (SHGetFolderPathW(nullptr, CSIDL_PROGRAMS, nullptr, SHGFP_TYPE_CURRENT, userPrograms) == S_OK) {
+                std::wstring dir = std::wstring(userPrograms) + L"\\" + fl.productName;
+                std::filesystem::create_directories(dir);
+                std::wstring linkPath = dir + L"\\" + fl.shortcutName;
+                ppf->Save(linkPath.c_str(), TRUE);
+            }
+
+            ppf->Release();
+        }
+        psl->Release();
+    }
+
+    if (coInit) {
+        CoUninitialize();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 版本信息
 // ---------------------------------------------------------------------------
@@ -400,6 +442,7 @@ bool Service::Install(AppFlavor flavor) {
 
         Start(flavor);
         CreateDesktopShortcut(fl, targetExe);
+        CreateStartMenuShortcut(fl, targetExe);
         std::wstring msg = L"" + std::wstring(fl.productName) + L" 服务已成功更新并启动!\n当前版本: " + currentVerStr;
         MessageBoxW(nullptr, msg.c_str(), L"ACMD 服务更新成功", MB_ICONINFORMATION | MB_OK);
         return true;
@@ -443,6 +486,7 @@ bool Service::Install(AppFlavor flavor) {
 
     Start(flavor);
     CreateDesktopShortcut(fl, targetExe);
+    CreateStartMenuShortcut(fl, targetExe);
     std::wstring msg = L"" + std::wstring(fl.productName) + L" 服务已成功安装至 " + targetDir + L" 并已启动!\n" +
                        L"现在直接在任意终端运行 " + std::wstring(fl.exeName) + L" 或双击桌面 " +
                        std::wstring(fl.shortcutName) + L" 图标即可秒开管理员终端。";

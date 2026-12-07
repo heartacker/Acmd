@@ -20,7 +20,7 @@ SetCompressor /SOLID lzma
 ; ------------------------------------------------------------------------------
 !define PRODUCT_NAME "ACMD"
 !define PRODUCT_FULL_NAME "ACMD (Admit Command)"
-!define PRODUCT_VERSION "1.0.0"
+!define PRODUCT_VERSION "0.0.2.0"
 !define PRODUCT_PUBLISHER "ACMD Project"
 !define PRODUCT_WEB_SITE "https://github.com/heartacker/ACMD"
 !define PRODUCT_DIR_REGKEY "Software\ACMD"
@@ -198,8 +198,8 @@ Function InstallApwshFlavor
     DetailPrint "正在将 APWSH 添加到系统 PATH..."
     nsExec::Exec "powershell -NoProfile -Command \"$$p = [Environment]::GetEnvironmentVariable('Path', 'Machine'); $$e = '$PROGRAMFILES64\APWSH'.TrimEnd('\'); if ((@($$p -split ';') | ForEach-Object { $$_.Trim().TrimEnd('\') }) -notcontains $$e) { [Environment]::SetEnvironmentVariable('Path', $$p + ';' + $$e, 'Machine') }\""
 
-    CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"
-    CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\Apwsh.lnk" "$PROGRAMFILES64\APWSH\apwsh.exe" "" "$PROGRAMFILES64\APWSH\apwsh.exe" 0
+    CreateDirectory "$SMPROGRAMS\APWSH"
+    CreateShortcut "$SMPROGRAMS\APWSH\Apwsh.lnk" "$PROGRAMFILES64\APWSH\apwsh.exe" "" "$PROGRAMFILES64\APWSH\apwsh.exe" 0
     CreateShortcut "$DESKTOP\Apwsh.lnk" "$PROGRAMFILES64\APWSH\apwsh.exe" "" "$PROGRAMFILES64\APWSH\apwsh.exe" 0
 FunctionEnd
 
@@ -220,9 +220,10 @@ Section "Uninstall"
 
     ; 2. 删除快捷方式
     Delete "$SMPROGRAMS\${PRODUCT_NAME}\Acmd.lnk"
-    Delete "$SMPROGRAMS\${PRODUCT_NAME}\Apwsh.lnk"
     Delete "$SMPROGRAMS\${PRODUCT_NAME}\卸载 ${PRODUCT_NAME}.lnk"
     RMDir "$SMPROGRAMS\${PRODUCT_NAME}"
+    Delete "$SMPROGRAMS\APWSH\Apwsh.lnk"
+    RMDir "$SMPROGRAMS\APWSH"
     Delete "$DESKTOP\Acmd.lnk"
     Delete "$DESKTOP\Apwsh.lnk"
 
