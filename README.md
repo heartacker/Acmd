@@ -4,6 +4,7 @@
 
 - **`acmd.exe`** —— 双击或命令行调用,无 UAC 弹窗秒开**管理员 CMD**(cmd 习惯:`/c` `/k`)
 - **`apwsh.exe`** —— 无 UAC 弹窗秒开**管理员 PowerShell**(pwsh 习惯:`-Command` `-NoExit` `-File`)
+- **`abash.exe`** —— 无 UAC 弹窗秒开**管理员 Git Bash**(bash 习惯:`-c` `-i`;需 Git for Windows,未安装自动回退 CMD)
 
 两者各自拥有独立的 Windows 服务、命名管道与安装目录,可以**同时安装、独立卸载、互不影响**。
 
@@ -12,20 +13,23 @@
 ## ✨ 核心特性
 
 1. **零 UAC 弹窗秒级提权**:
-   - 依赖本地后台服务(`ACMDService` / `APWSHService`,基于 Session 0 提权中继架构)。
+   - 依赖本地后台服务(`ACMDService` / `APWSHService` / `ABASHService`,基于 Session 0 提权中继架构)。
    - 双击或 CLI 调用均无需经历 Windows 系统的 UAC 确认弹窗。
-2. **一份代码两种形态,完全独立**:
+2. **一份代码三种形态,完全独立**:
    - `acmd` → 独立服务 `ACMDService`、独立管道 `\\.\pipe\ACMD_Elevation_Pipe`、安装于 `C:\Program Files\ACMD`。
    - `apwsh` → 独立服务 `APWSHService`、独立管道 `\\.\pipe\APWSH_Elevation_Pipe`、安装于 `C:\Program Files\APWSH`。
-   - 可同时安装;卸载/启停其中一个不影响另一个。
+   - `abash` → 独立服务 `ABASHService`、独立管道 `\\.\pipe\ABASH_Elevation_Pipe`、安装于 `C:\Program Files\ABASH`。
+   - 可同时安装;卸载/启停其中一个不影响其他。
 3. **智能检测与无缝兼容**:
    - 终端宿主:优先 **Windows Terminal (`wt.exe`)**,未安装自动回退普通控制台窗口;`--wt` / `--console` 可强制。
    - PowerShell:优先 **pwsh.exe (PowerShell 7+)**,未安装自动回退系统自带 **powershell.exe**,两者均不可用时最终回退 **cmd.exe**。
+   - Git Bash:PATH 中的 bash.exe(排除 System32 的 WSL bash)→ Git\bin 标准位置 → 用户级安装 → 最终回退 **cmd.exe**。
 4. **工作目录智能继承**:
-   - 在任意目录下执行 `acmd` / `apwsh`,打开的管理员终端自动定位在**当前工作目录**。
+   - 在任意目录下执行 `acmd` / `apwsh` / `abash`,打开的管理员终端自动定位在**当前工作目录**。
 5. **符合各自 shell 的命令习惯**:
    - `acmd /c`、`acmd /k` 复刻 `cmd /c`、`cmd /k`。
    - `apwsh -c/-Command`、`apwsh -k/-NoExit`、`apwsh -File` 复刻 pwsh 对应语义。
+    - `abash -c`、`abash -i` 复刻 bash 语义(命令作为单参数交 bash 解释,`>` `&&` `|` 原生支持)。
    - 开关之后的参数**原文透传**,引号与特殊符号不破坏。
 6. **降级保障机制**:
    - 若后台服务未安装或异常停止,自动降级为标准 `ShellExecute(runas)`(带 UAC 弹窗),确保随时可用。
@@ -89,7 +93,7 @@
     2. 主机安全驱动的调用者路径防护(如阿里旺旺捆绑的 AlibabaProtect/AliPaladin):拒绝用户路径进程及其子进程写入受保护位置。
     服务不可用(首次安装)时回退 `CopyFile` 自迁移;场景 1 下迁移同样受限——需先修复目录标签,场景 2 下需手动把 exe 放入受信目录。
   - 首次安装会尝试自动提权(管理员组成员免确认弹窗;标准用户需输入管理员凭据)。
-- **NSIS 安装包**:`acmd_setup.exe` 提供"选择安装形态"页面,可勾选 acmd、apwsh 或两者同时安装。
+- **NSIS 安装包**:`acmd_setup.exe` 提供"选择安装形态"页面,可勾选 acmd、apwsh、abash 的任意组合。
 - **开发场景**:仓库根目录的 `安装服务(管理员运行).bat` 支持选择把当前目录的 exe 注册为服务。
 
 ### 2. 日常使用
@@ -127,6 +131,19 @@
 | `apwsh --install [--pwsh\|--cmd]` | 安装对应形态的独立服务(默认本形态) |
 | `apwsh --uninstall` / `--start` / `--stop` | 卸载 / 启动 / 停止本形态服务 |
 | `apwsh -service` | 供 Windows 服务控制管理器调用的服务入口 |
+
+### abash(bash 习惯)
+
+| 命令 | 说明 |
+|---|---|
+| `abash` | 在当前目录秒开管理员 Git Bash(需 Git for Windows;回退链:bash.exe → cmd.exe) |
+| `abash --wt` / `abash --console` | 强制 Windows Terminal / 普通控制台窗口 |
+| `abash -c <命令>` | **bash -c 语义**:执行命令后退出(命令作为单参数交 bash 解释,`>` `&&` `\|` 原生支持) |
+| `abash -i <命令>` | 执行命令后保留交互窗口(命令完成后 `exec bash` 接力) |
+| `abash -k <命令>` | 同 `-i`(-k 为跨形态统一别名) |
+| `abash --cmd` / `abash --pwsh` | 本次调用切换为 CMD / PowerShell 形态 |
+| `abash --install [--bash\|--cmd\|--pwsh]` | 安装对应形态的独立服务(默认本形态) |
+| `abash --uninstall` / `--start` / `--stop` | 卸载 / 启动 / 停止本形态服务 |
 
 > 说明:`-c`/`-k` 是两个形态通用的执行语义开关;`-Command`/`-NoExit`/`-File` 是 apwsh 形态的别名。开关之后的全部参数原样透传给目标 shell(引号、管道、重定向等不破坏)。命令超过 2047 字符会直接报错而不是截断执行。
 
@@ -237,4 +254,4 @@ ACMD/
 - **没有安装 PowerShell 7 会怎样?**
   apwsh 自动回退到系统自带的 Windows PowerShell 5.1(`powershell.exe`),任何 Windows 都可用;若连 Windows PowerShell 也缺失(极端精简系统),最终回退 `cmd.exe`,命令开关语义自动切换为 cmd 习惯(`/c` `/k`)。
 - **卸载会删除另一个形态吗?**
-  不会。`acmd --uninstall` 只删除 `ACMDService`,`apwsh --uninstall` 只删除 `APWSHService`,两者完全独立。NSIS 控制面板卸载则会同时清理两个形态。
+  不会。`acmd --uninstall` 只删除 `ACMDService`,`apwsh --uninstall` 只删除 `APWSHService`,`abash --uninstall` 只删除 `ABASHService`,三者完全独立。NSIS 控制面板卸载则会同时清理全部形态。

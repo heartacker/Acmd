@@ -172,9 +172,13 @@ bool Client::LaunchFallback(
         );
     } else {
         if (outLaunchedTerminal) {
-            *outLaunchedTerminal = (shell.kind == ShellKind::kPowerShell)
-                ? L"PowerShell (Fallback RunAs)"
-                : L"Command Prompt (Fallback RunAs)";
+            if (shell.kind == ShellKind::kPowerShell) {
+                *outLaunchedTerminal = L"PowerShell (Fallback RunAs)";
+            } else if (shell.kind == ShellKind::kBash) {
+                *outLaunchedTerminal = L"Git Bash (Fallback RunAs)";
+            } else {
+                *outLaunchedTerminal = L"Command Prompt (Fallback RunAs)";
+            }
         }
 
         hInst = ShellExecuteW(
@@ -255,7 +259,14 @@ bool Client::DeployViaService(AppFlavor flavor, bool forInstall, const std::wstr
         selfPath = selfBuf;
     }
     std::wstring targetExe = Service::GetDefaultInstallExePath(flavor);
-    std::wstring flavorFlag = (flavor == AppFlavor::kPowerShell) ? L"--pwsh" : L"--cmd";
+    std::wstring flavorFlag;
+    if (flavor == AppFlavor::kPowerShell) {
+        flavorFlag = L"--pwsh";
+    } else if (flavor == AppFlavor::kBash) {
+        flavorFlag = L"--bash";
+    } else {
+        flavorFlag = L"--cmd";
+    }
 
     WCHAR sysDir[MAX_PATH] = {0};
     GetSystemDirectoryW(sysDir, MAX_PATH);

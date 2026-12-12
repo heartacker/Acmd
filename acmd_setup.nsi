@@ -28,6 +28,7 @@ SetCompressor /SOLID lzma
 
 Var InstCmd
 Var InstPwsh
+Var InstBash
 Var LaunchTarget
 Var GrantOff
 Var GrantUac
@@ -75,29 +76,31 @@ Page custom FlavorPageCreate FlavorPageLeave
 ; 形态选择页(完全独立,可同时安装)
 ; ------------------------------------------------------------------------------
 Function FlavorPageCreate
-    !insertmacro MUI_HEADER_TEXT "选择安装形态" "acmd 与 apwsh 完全独立,可同时安装"
+    !insertmacro MUI_HEADER_TEXT "选择安装形态" "acmd / apwsh / abash 完全独立,可同时安装"
     nsDialogs::Create 1018
     Pop $0
     ${If} $0 == 0
         Abort
     ${EndIf}
 
-    ${NSD_CreateLabel} 0 0 100% 24u "选择要安装的命令(两者完全独立,可同时安装):"
+    ${NSD_CreateLabel} 0 0 100% 24u "选择要安装的命令(各形态完全独立,可同时安装):"
     Pop $0
 
     ${NSD_CreateCheckbox} 0 32u 100% 12u "acmd —— 秒开管理员 CMD (cmd 习惯: /c /k)"
     Pop $InstCmd
     ${NSD_CreateCheckbox} 0 48u 100% 12u "apwsh —— 秒开管理员 PowerShell (pwsh 习惯: -Command / -NoExit / -File)"
     Pop $InstPwsh
+    ${NSD_CreateCheckbox} 0 64u 100% 12u "abash —— 秒开管理员 Git Bash (bash 习惯: -c / -i;需 Git for Windows)"
+    Pop $InstBash
 
     ; Grant 模式选择(标准用户免密提权;⚠ 等同本地提权后门,仅限自有受控机器)
-    ${NSD_CreateLabel} 0 72u 100% 24u "Grant 模式 —— 让标准用户也能免密开高权限终端(⚠ 等同本地提权后门,仅限自有受控机器):"
+    ${NSD_CreateLabel} 0 88u 100% 24u "Grant 模式 —— 让标准用户也能免密开高权限终端(⚠ 等同本地提权后门,仅限自有受控机器):"
     Pop $0
-    ${NSD_CreateRadioButton} 0 96u 100% 12u "关闭(默认)"
+    ${NSD_CreateRadioButton} 0 112u 100% 12u "关闭(默认)"
     Pop $GrantOff
-    ${NSD_CreateRadioButton} 0 110u 100% 12u "kUac —— 免密拿'你本人身份'的管理员终端(需域环境;无域自动回退 SYSTEM)"
+    ${NSD_CreateRadioButton} 0 126u 100% 12u "kUac —— 免密拿'你本人身份'的管理员终端(需域环境;无域自动回退 SYSTEM)"
     Pop $GrantUac
-    ${NSD_CreateRadioButton} 0 124u 100% 12u "kSystem —— 直接 SYSTEM 身份终端(零弹窗,域认证失效)"
+    ${NSD_CreateRadioButton} 0 140u 100% 12u "kSystem —— 直接 SYSTEM 身份终端(零弹窗,域认证失效)"
     Pop $GrantSys
 
     ; 默认勾选 acmd;返回本页时恢复上次选择
@@ -107,11 +110,17 @@ Function FlavorPageCreate
     ${If} $InstPwsh == ""
         StrCpy $InstPwsh 0
     ${EndIf}
+    ${If} $InstBash == ""
+        StrCpy $InstBash 0
+    ${EndIf}
     ${If} $InstCmd == 1
         ${NSD_Check} $InstCmd
     ${EndIf}
     ${If} $InstPwsh == 1
         ${NSD_Check} $InstPwsh
+    ${EndIf}
+    ${If} $InstBash == 1
+        ${NSD_Check} $InstBash
     ${EndIf}
 
     ; Grant 默认 kSystem(用户指定);返回本页时恢复上次选择
@@ -132,13 +141,16 @@ FunctionEnd
 Function FlavorPageLeave
     ${NSD_GetState} $InstCmd $1
     ${NSD_GetState} $InstPwsh $2
+    ${NSD_GetState} $InstBash $6
     ${If} $1 == 0
     ${AndIf} $2 == 0
+    ${AndIf} $6 == 0
         MessageBox MB_ICONEXCLAMATION "请至少选择一种安装形态。"
         Abort
     ${EndIf}
     StrCpy $InstCmd $1
     StrCpy $InstPwsh $2
+    StrCpy $InstBash $6
 
     ${NSD_GetState} $GrantOff $3
     ${NSD_GetState} $GrantUac $4
@@ -174,11 +186,18 @@ Section "MainSection" SEC01
         ${EndIf}
     ${EndIf}
 
-    ; 生成卸载程序与控制面板注册(单一产品入口,卸载会清理两种形态)
+    ${If} $InstBash == 1
+        Call InstallAbashFlavor
+        ${If} $LaunchTarget == ""
+            StrCpy $LaunchTarget "$PROGRAMFILES64\ABASH\abash.exe"
+        ${EndIf}
+    ${EndIf}
+
+    ; 生成卸载程序与控制面板注册(单一产品入口,卸载会清理全部形态)
     SetRegView 64
     WriteUninstaller "$PROGRAMFILES64\ACMD\uninstall.exe"
     WriteRegStr HKLM "${PRODUCT_DIR_REGKEY}" "InstallDir" "$PROGRAMFILES64\ACMD"
-    WriteRegStr HKLM "${PRODUCT_UNINST_KEY}" "DisplayName" "${PRODUCT_FULL_NAME} (acmd + apwsh, Zero-UAC Terminal Launcher)"
+    WriteRegStr HKLM "${PRODUCT_UNINST_KEY}" "DisplayName" "${PRODUCT_FULL_NAME} (acmd + apwsh + abash, Zero-UAC Terminal Launcher)"
     WriteRegStr HKLM "${PRODUCT_UNINST_KEY}" "UninstallString" '"$PROGRAMFILES64\ACMD\uninstall.exe"'
     WriteRegStr HKLM "${PRODUCT_UNINST_KEY}" "InstallLocation" "$PROGRAMFILES64\ACMD"
     WriteRegStr HKLM "${PRODUCT_UNINST_KEY}" "DisplayIcon" '"$LaunchTarget",0'
@@ -250,19 +269,49 @@ Function InstallApwshFlavor
 FunctionEnd
 
 ; ------------------------------------------------------------------------------
+; abash 形态安装(独立服务 ABASHService;需 Git for Windows,未安装时回退 CMD)
+; ------------------------------------------------------------------------------
+Function InstallAbashFlavor
+    DetailPrint "正在安装 abash (管理员 Git Bash 启动器)..."
+    nsExec::Exec 'taskkill /F /IM abash.exe'
+    nsExec::Exec 'sc stop ABASHService'
+    nsExec::Exec 'sc delete ABASHService'
+    Sleep 1000
+
+    SetOutPath "$PROGRAMFILES64\ABASH"
+    File /oname=abash.exe "bin\x64\Release\acmd.exe"
+
+    DetailPrint "正在注册 ABASHService 系统服务..."
+    nsExec::Exec 'sc create ABASHService binPath= "\"$PROGRAMFILES64\ABASH\abash.exe\" -service$GrantSuffix" start= auto DisplayName= "ABASH (Admin Bash) Service"'
+    nsExec::Exec 'sc description ABASHService "ABASH Service: Zero-UAC Elevated Git Bash Terminal Provider"'
+    nsExec::Exec 'sc failure ABASHService reset= 86400 actions= restart/5000/restart/5000/restart/5000'
+    nsExec::Exec 'sc start ABASHService'
+
+    DetailPrint "正在将 ABASH 添加到系统 PATH..."
+    nsExec::Exec "powershell -NoProfile -Command \"$$p = [Environment]::GetEnvironmentVariable('Path', 'Machine'); $$e = '$PROGRAMFILES64\ABASH'.TrimEnd('\'); if ((@($$p -split ';') | ForEach-Object { $$_.Trim().TrimEnd('\') }) -notcontains $$e) { [Environment]::SetEnvironmentVariable('Path', $$p + ';' + $$e, 'Machine') }\""
+
+    CreateDirectory "$SMPROGRAMS\ABASH"
+    CreateShortcut "$SMPROGRAMS\ABASH\Abash.lnk" "$PROGRAMFILES64\ABASH\abash.exe" "" "$PROGRAMFILES64\ABASH\abash.exe" 0
+    CreateShortcut "$DESKTOP\Abash.lnk" "$PROGRAMFILES64\ABASH\abash.exe" "" "$PROGRAMFILES64\ABASH\abash.exe" 0
+FunctionEnd
+
+; ------------------------------------------------------------------------------
 ; Uninstaller Section
 ; ------------------------------------------------------------------------------
 Section "Uninstall"
     SetShellVarContext all
 
-    ; 1. 终止进程并停止删除两个独立服务
+    ; 1. 终止进程并停止删除三个独立服务
     nsExec::Exec 'taskkill /F /IM acmd.exe'
     nsExec::Exec 'taskkill /F /IM apwsh.exe'
+    nsExec::Exec 'taskkill /F /IM abash.exe'
     Sleep 500
     nsExec::Exec 'sc stop ACMDService'
     nsExec::Exec 'sc delete ACMDService'
     nsExec::Exec 'sc stop APWSHService'
     nsExec::Exec 'sc delete APWSHService'
+    nsExec::Exec 'sc stop ABASHService'
+    nsExec::Exec 'sc delete ABASHService'
 
     ; 2. 删除快捷方式
     Delete "$SMPROGRAMS\${PRODUCT_NAME}\Acmd.lnk"
@@ -270,11 +319,14 @@ Section "Uninstall"
     RMDir "$SMPROGRAMS\${PRODUCT_NAME}"
     Delete "$SMPROGRAMS\APWSH\Apwsh.lnk"
     RMDir "$SMPROGRAMS\APWSH"
+    Delete "$SMPROGRAMS\ABASH\Abash.lnk"
+    RMDir "$SMPROGRAMS\ABASH"
     Delete "$DESKTOP\Acmd.lnk"
     Delete "$DESKTOP\Apwsh.lnk"
+    Delete "$DESKTOP\Abash.lnk"
 
-    ; 3. 从系统 PATH 中移除两个目录
-    nsExec::Exec "powershell -NoProfile -Command \"$$p = [Environment]::GetEnvironmentVariable('Path', 'Machine'); $$n = (@($$p -split ';') | ForEach-Object { $$_.Trim().TrimEnd('\') } | Where-Object { $$_ -ne '$PROGRAMFILES64\ACMD' -and $$_ -ne '$PROGRAMFILES64\APWSH' -and $$_ -ne '' }) -join ';'; [Environment]::SetEnvironmentVariable('Path', $$n, 'Machine')\""
+    ; 3. 从系统 PATH 中移除三个目录
+    nsExec::Exec "powershell -NoProfile -Command \"$$p = [Environment]::GetEnvironmentVariable('Path', 'Machine'); $$n = (@($$p -split ';') | ForEach-Object { $$_.Trim().TrimEnd('\') } | Where-Object { $$_ -ne '$PROGRAMFILES64\ACMD' -and $$_ -ne '$PROGRAMFILES64\APWSH' -and $$_ -ne '$PROGRAMFILES64\ABASH' -and $$_ -ne '' }) -join ';'; [Environment]::SetEnvironmentVariable('Path', $$n, 'Machine')\""
 
     ; 4. 删除文件及目录(含 Grant 模式可能残留的状态文件)
     Delete "$PROGRAMFILES64\ACMD\acmd.exe"
@@ -284,6 +336,9 @@ Section "Uninstall"
     Delete "$PROGRAMFILES64\APWSH\apwsh.exe"
     Delete "$PROGRAMFILES64\APWSH\apwsh.exe.grant.state"
     RMDir "$PROGRAMFILES64\APWSH"
+    Delete "$PROGRAMFILES64\ABASH\abash.exe"
+    Delete "$PROGRAMFILES64\ABASH\abash.exe.grant.state"
+    RMDir "$PROGRAMFILES64\ABASH"
 
     ; 5. 删除注册表项
     SetRegView 64

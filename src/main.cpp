@@ -46,6 +46,16 @@ static bool MatchExecSwitch(AppFlavor flavor, const std::wstring& arg, ExecMode*
             *isFileSwitch = true;
             return true;
         }
+    } else if (flavor == AppFlavor::kBash) {
+        // bash 习惯:-c 执行后退出;-i 交互(保留窗口,-k 为跨形态统一别名)
+        if (arg == L"-c" || arg == L"-C") {
+            *execMode = ExecMode::kCloseAfterRun;
+            return true;
+        }
+        if (arg == L"-i" || arg == L"-I" || arg == L"-k" || arg == L"-K") {
+            *execMode = ExecMode::kKeepAfterRun;
+            return true;
+        }
     } else {
         // cmd 习惯:/c 执行后退出,/k 保留窗口
         if (arg == L"/c" || arg == L"-c" || arg == L"/C" || arg == L"-C") {
@@ -62,7 +72,13 @@ static bool MatchExecSwitch(AppFlavor flavor, const std::wstring& arg, ExecMode*
 
 // 形态对应的显式开关(用于提权重启时保持形态)
 static std::wstring GetFlavorFlag(AppFlavor flavor) {
-    return (flavor == AppFlavor::kPowerShell) ? L"--pwsh" : L"--cmd";
+    if (flavor == AppFlavor::kPowerShell) {
+        return L"--pwsh";
+    }
+    if (flavor == AppFlavor::kBash) {
+        return L"--bash";
+    }
+    return L"--cmd";
 }
 
 // ---------------------------------------------------------------------------
@@ -201,15 +217,41 @@ static std::wstring BuildHelpText(AppFlavor flavor) {
             L"  apwsh.exe -k <命令>              执行后保留窗口 (pwsh -NoExit 语义)\n"
             L"  apwsh.exe -NoExit <命令>         同上\n"
             L"  apwsh.exe -File <脚本> [参数]    以管理员运行脚本后退出\n"
-            L"  apwsh.exe --cmd                  本次切换为 CMD 形态 (等同 acmd)\n\n"
+            L"  apwsh.exe --cmd                  本次切换为 CMD 形态 (等同 acmd)\n"
+            L"  apwsh.exe --bash                 本次切换为 Git Bash 形态 (等同 abash)\n\n"
             L"服务管理:\n"
             L"  apwsh.exe --install / --update   安装或更新 APWSH 后台服务(零 UAC 自我更新)\n"
             L"  apwsh.exe --uninstall            停止并卸载 APWSH 后台服务\n"
             L"  apwsh.exe --start / --stop       启动 / 停止后台服务\n"
-            L"  apwsh.exe --install --cmd        安装为 acmd (CMD 形态,相互独立)\n\n"
+            L"  apwsh.exe --install --cmd        安装为 acmd (CMD 形态,相互独立)\n"
+            L"  apwsh.exe --install --bash       安装为 abash (Git Bash 形态,相互独立)\n\n"
             L"Grant 模式(自担风险,详见 README 安全模型):\n"
-            L"  apwsh.exe --install --grant-admin        标准用户免密开管理员终端(瞬时加组→UAC 现算)\n"
+            L"  apwsh.exe --install --grant-admin        标准用户免密开管理员终端(S4U 现造令牌)\n"
             L"  apwsh.exe --install --grant-admin=system 终端以 SYSTEM 身份运行(不碰管理员组)";
+    }
+
+    if (flavor == AppFlavor::kBash) {
+        return
+            L"ABASH (Admin Bash) - 免 UAC 秒开管理员 Git Bash 终端\n\n"
+            L"用法:\n"
+            L"  abash.exe                在当前目录秒开管理员 Git Bash\n"
+            L"                          (需 Git for Windows;未安装时回退 CMD)\n"
+            L"  abash.exe --wt           强制用 Windows Terminal 打开\n"
+            L"  abash.exe --console      强制用普通控制台窗口打开\n"
+            L"  abash.exe -c <命令>      执行命令后退出 (bash -c 语义)\n"
+            L"  abash.exe -i <命令>      执行后保留交互窗口 (命令完成后 exec bash)\n"
+            L"  abash.exe -k <命令>      同上(-k 为跨形态统一别名)\n"
+            L"  abash.exe --cmd          本次切换为 CMD 形态 (等同 acmd)\n"
+            L"  abash.exe --pwsh         本次切换为 PowerShell 形态 (等同 apwsh)\n\n"
+            L"服务管理:\n"
+            L"  abash.exe --install / --update   安装或更新 ABASH 后台服务(零 UAC 自我更新)\n"
+            L"  abash.exe --uninstall            停止并卸载 ABASH 后台服务\n"
+            L"  abash.exe --start / --stop       启动 / 停止后台服务\n"
+            L"  abash.exe --install --cmd        安装为 acmd (CMD 形态,相互独立)\n"
+            L"  abash.exe --install --pwsh       安装为 apwsh (PowerShell 形态,相互独立)\n\n"
+            L"Grant 模式(自担风险,详见 README 安全模型):\n"
+            L"  abash.exe --install --grant-admin        标准用户免密开管理员终端(S4U 现造令牌)\n"
+            L"  abash.exe --install --grant-admin=system 终端以 SYSTEM 身份运行(不碰管理员组)";
     }
 
     return
@@ -221,14 +263,16 @@ static std::wstring BuildHelpText(AppFlavor flavor) {
         L"  acmd.exe /c <命令>       在管理员终端执行命令,执行完后关闭窗口 (cmd /c 语义)\n"
         L"  acmd.exe /k <命令>       在管理员终端执行命令,执行完后保留窗口 (cmd /k 语义)\n"
         L"  acmd.exe -c/-k <命令>    等同于 /c /k\n"
-        L"  acmd.exe --pwsh          本次切换为 PowerShell 形态 (等同 apwsh)\n\n"
+        L"  acmd.exe --pwsh          本次切换为 PowerShell 形态 (等同 apwsh)\n"
+        L"  acmd.exe --bash          本次切换为 Git Bash 形态 (等同 abash)\n\n"
         L"服务管理:\n"
         L"  acmd.exe --install / --update  安装或更新 ACMD 后台服务(零 UAC 自我更新)\n"
         L"  acmd.exe --uninstall     停止并卸载 ACMD 后台服务\n"
         L"  acmd.exe --start / --stop\n"
-        L"  acmd.exe --install --pwsh    安装为 apwsh (PowerShell 形态,相互独立)\n\n"
+        L"  acmd.exe --install --pwsh    安装为 apwsh (PowerShell 形态,相互独立)\n"
+        L"  acmd.exe --install --bash    安装为 abash (Git Bash 形态,相互独立)\n\n"
         L"Grant 模式(自担风险,详见 README 安全模型):\n"
-        L"  acmd.exe --install --grant-admin        标准用户免密开管理员终端(瞬时加组→UAC 现算)\n"
+        L"  acmd.exe --install --grant-admin        标准用户免密开管理员终端(S4U 现造令牌)\n"
         L"  acmd.exe --install --grant-admin=system 终端以 SYSTEM 身份运行(不碰管理员组)";
 }
 
@@ -338,6 +382,8 @@ int WINAPI wWinMain(
             flavor = AppFlavor::kCmd;
         } else if (arg == L"--pwsh" || arg == L"-pwsh" || arg == L"--ps" || arg == L"-ps") {
             flavor = AppFlavor::kPowerShell;
+        } else if (arg == L"--bash" || arg == L"-bash" || arg == L"--sh" || arg == L"-sh") {
+            flavor = AppFlavor::kBash;
         } else if (arg == L"--wt" || arg == L"-wt") {
             terminalHost = TerminalHost::kWT;
         } else if (arg == L"--console" || arg == L"--no-wt") {
