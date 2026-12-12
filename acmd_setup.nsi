@@ -221,6 +221,7 @@ Function InstallAcmdFlavor
 
     SetOutPath "$PROGRAMFILES64\ACMD"
     File "bin\x64\Release\acmd.exe"
+    File /oname=ACMD.ico "resources\flavor-cmd.ico"
 
     DetailPrint "正在注册 ACMDService 系统服务..."
     nsExec::Exec 'sc create ACMDService binPath= "\"$PROGRAMFILES64\ACMD\acmd.exe\" -service$GrantSuffix" start= auto DisplayName= "ACMD (Admit Command) Service"'
@@ -232,8 +233,8 @@ Function InstallAcmdFlavor
     nsExec::Exec "powershell -NoProfile -Command \"$$p = [Environment]::GetEnvironmentVariable('Path', 'Machine'); $$e = '$PROGRAMFILES64\ACMD'.TrimEnd('\'); if ((@($$p -split ';') | ForEach-Object { $$_.Trim().TrimEnd('\') }) -notcontains $$e) { [Environment]::SetEnvironmentVariable('Path', $$p + ';' + $$e, 'Machine') }\""
 
     CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"
-    CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\Acmd.lnk" "$PROGRAMFILES64\ACMD\acmd.exe" "" "$PROGRAMFILES64\ACMD\acmd.exe" 0
-    CreateShortcut "$DESKTOP\Acmd.lnk" "$PROGRAMFILES64\ACMD\acmd.exe" "" "$PROGRAMFILES64\ACMD\acmd.exe" 0
+    CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\Acmd.lnk" "$PROGRAMFILES64\ACMD\acmd.exe" "" "$PROGRAMFILES64\ACMD\ACMD.ico" 0
+    CreateShortcut "$DESKTOP\Acmd.lnk" "$PROGRAMFILES64\ACMD\acmd.exe" "" "$PROGRAMFILES64\ACMD\ACMD.ico" 0
 
     ; 清理旧版安装器遗留的开始菜单条目:
     ; "卸载"入口指向 uninstall.exe(需管理员),开始菜单搜索 acmd 时会命中,标准用户误点即弹管理员密码框
@@ -253,6 +254,7 @@ Function InstallApwshFlavor
 
     SetOutPath "$PROGRAMFILES64\APWSH"
     File /oname=apwsh.exe "bin\x64\Release\acmd.exe"
+    File /oname=APWSH.ico "resources\flavor-pwsh.ico"
 
     DetailPrint "正在注册 APWSHService 系统服务..."
     nsExec::Exec 'sc create APWSHService binPath= "\"$PROGRAMFILES64\APWSH\apwsh.exe\" -service$GrantSuffix" start= auto DisplayName= "APWSH (Admin PowerShell) Service"'
@@ -264,8 +266,8 @@ Function InstallApwshFlavor
     nsExec::Exec "powershell -NoProfile -Command \"$$p = [Environment]::GetEnvironmentVariable('Path', 'Machine'); $$e = '$PROGRAMFILES64\APWSH'.TrimEnd('\'); if ((@($$p -split ';') | ForEach-Object { $$_.Trim().TrimEnd('\') }) -notcontains $$e) { [Environment]::SetEnvironmentVariable('Path', $$p + ';' + $$e, 'Machine') }\""
 
     CreateDirectory "$SMPROGRAMS\APWSH"
-    CreateShortcut "$SMPROGRAMS\APWSH\Apwsh.lnk" "$PROGRAMFILES64\APWSH\apwsh.exe" "" "$PROGRAMFILES64\APWSH\apwsh.exe" 0
-    CreateShortcut "$DESKTOP\Apwsh.lnk" "$PROGRAMFILES64\APWSH\apwsh.exe" "" "$PROGRAMFILES64\APWSH\apwsh.exe" 0
+    CreateShortcut "$SMPROGRAMS\APWSH\Apwsh.lnk" "$PROGRAMFILES64\APWSH\apwsh.exe" "" "$PROGRAMFILES64\APWSH\APWSH.ico" 0
+    CreateShortcut "$DESKTOP\Apwsh.lnk" "$PROGRAMFILES64\APWSH\apwsh.exe" "" "$PROGRAMFILES64\APWSH\APWSH.ico" 0
 FunctionEnd
 
 ; ------------------------------------------------------------------------------
@@ -280,6 +282,7 @@ Function InstallAbashFlavor
 
     SetOutPath "$PROGRAMFILES64\ABASH"
     File /oname=abash.exe "bin\x64\Release\acmd.exe"
+    File /oname=ABASH.ico "resources\flavor-bash.ico"
 
     DetailPrint "正在注册 ABASHService 系统服务..."
     nsExec::Exec 'sc create ABASHService binPath= "\"$PROGRAMFILES64\ABASH\abash.exe\" -service$GrantSuffix" start= auto DisplayName= "ABASH (Admin Bash) Service"'
@@ -291,8 +294,8 @@ Function InstallAbashFlavor
     nsExec::Exec "powershell -NoProfile -Command \"$$p = [Environment]::GetEnvironmentVariable('Path', 'Machine'); $$e = '$PROGRAMFILES64\ABASH'.TrimEnd('\'); if ((@($$p -split ';') | ForEach-Object { $$_.Trim().TrimEnd('\') }) -notcontains $$e) { [Environment]::SetEnvironmentVariable('Path', $$p + ';' + $$e, 'Machine') }\""
 
     CreateDirectory "$SMPROGRAMS\ABASH"
-    CreateShortcut "$SMPROGRAMS\ABASH\Abash.lnk" "$PROGRAMFILES64\ABASH\abash.exe" "" "$PROGRAMFILES64\ABASH\abash.exe" 0
-    CreateShortcut "$DESKTOP\Abash.lnk" "$PROGRAMFILES64\ABASH\abash.exe" "" "$PROGRAMFILES64\ABASH\abash.exe" 0
+    CreateShortcut "$SMPROGRAMS\ABASH\Abash.lnk" "$PROGRAMFILES64\ABASH\abash.exe" "" "$PROGRAMFILES64\ABASH\ABASH.ico" 0
+    CreateShortcut "$DESKTOP\Abash.lnk" "$PROGRAMFILES64\ABASH\abash.exe" "" "$PROGRAMFILES64\ABASH\ABASH.ico" 0
 FunctionEnd
 
 ; ------------------------------------------------------------------------------
@@ -331,13 +334,16 @@ Section "Uninstall"
     ; 4. 删除文件及目录(含 Grant 模式可能残留的状态文件)
     Delete "$PROGRAMFILES64\ACMD\acmd.exe"
     Delete "$PROGRAMFILES64\ACMD\acmd.exe.grant.state"
+    Delete "$PROGRAMFILES64\ACMD\ACMD.ico"
     Delete "$PROGRAMFILES64\ACMD\uninstall.exe"
     RMDir "$PROGRAMFILES64\ACMD"
     Delete "$PROGRAMFILES64\APWSH\apwsh.exe"
     Delete "$PROGRAMFILES64\APWSH\apwsh.exe.grant.state"
+    Delete "$PROGRAMFILES64\APWSH\APWSH.ico"
     RMDir "$PROGRAMFILES64\APWSH"
     Delete "$PROGRAMFILES64\ABASH\abash.exe"
     Delete "$PROGRAMFILES64\ABASH\abash.exe.grant.state"
+    Delete "$PROGRAMFILES64\ABASH\ABASH.ico"
     RMDir "$PROGRAMFILES64\ABASH"
 
     ; 5. 删除注册表项

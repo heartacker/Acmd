@@ -27,6 +27,7 @@ enum class ShellKind : DWORD {
 
 // 单一形态的全部身份信息
 struct FlavorInfo {
+    AppFlavor flavor;          // 形态枚举(用于解压对应主题图标等)
     PCWSTR exeName;            // acmd.exe / apwsh.exe
     PCWSTR productName;        // ACMD / APWSH
     PCWSTR installDirName;     // Program Files 下的目录名:ACMD / APWSH
@@ -40,6 +41,7 @@ struct FlavorInfo {
 
 inline const FlavorInfo& GetFlavorInfo(AppFlavor flavor) {
     static const FlavorInfo kCmdFlavor = {
+        AppFlavor::kCmd,
         L"acmd.exe",
         L"ACMD",
         L"ACMD",
@@ -52,6 +54,7 @@ inline const FlavorInfo& GetFlavorInfo(AppFlavor flavor) {
     };
 
     static const FlavorInfo kPwshFlavor = {
+        AppFlavor::kPowerShell,
         L"apwsh.exe",
         L"APWSH",
         L"APWSH",
@@ -64,6 +67,7 @@ inline const FlavorInfo& GetFlavorInfo(AppFlavor flavor) {
     };
 
     static const FlavorInfo kBashFlavor = {
+        AppFlavor::kBash,
         L"abash.exe",
         L"ABASH",
         L"ABASH",

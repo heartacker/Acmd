@@ -41,6 +41,54 @@ std::wstring Service::GetDefaultInstallExePath(AppFlavor flavor) {
     return GetDefaultInstallDir(flavor) + L"\\" + GetFlavorInfo(flavor).exeName;
 }
 
+// ---------------------------------------------------------------------------
+// 形态主题图标:三份 .ico 以 RCDATA 内嵌于单二进制,安装时按形态自解压到
+// 安装目录,快捷方式引用它(单二进制共享同一个嵌入图标,形态差异由此体现)
+// ---------------------------------------------------------------------------
+
+#include "../resources/resource.h"
+
+static PCWSTR FlavorIconResourceId(AppFlavor flavor) {
+    switch (flavor) {
+        case AppFlavor::kPowerShell: return MAKEINTRESOURCEW(IDR_FLAVOR_ICON_PWSH);
+        case AppFlavor::kBash:       return MAKEINTRESOURCEW(IDR_FLAVOR_ICON_BASH);
+        default:                     return MAKEINTRESOURCEW(IDR_FLAVOR_ICON_CMD);
+    }
+}
+
+// 把当前形态的主题图标解压到 exe 旁的 <productName>.ico;失败返回空
+static std::wstring ExtractFlavorIcon(AppFlavor flavor, const std::wstring& exePath) {
+    size_t slash = exePath.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) {
+        return L"";
+    }
+    std::wstring icoPath = exePath.substr(0, slash + 1) + GetFlavorInfo(flavor).productName + L".ico";
+
+    HRSRC hRes = FindResourceW(nullptr, FlavorIconResourceId(flavor), RT_RCDATA);
+    if (!hRes) {
+        return L"";
+    }
+    HGLOBAL hData = LoadResource(nullptr, hRes);
+    if (!hData) {
+        return L"";
+    }
+    LPVOID p = LockResource(hData);
+    DWORD size = SizeofResource(nullptr, hRes);
+    if (!p || size == 0) {
+        return L"";
+    }
+
+    HANDLE hFile = CreateFileW(icoPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return L"";
+    }
+    DWORD written = 0;
+    WriteFile(hFile, p, size, &written, nullptr);
+    CloseHandle(hFile);
+    return (written == size) ? icoPath : L"";
+}
+
 // 在桌面创建快捷方式
 static void CreateDesktopShortcut(const FlavorInfo& fl, const std::wstring& exePath) {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -49,9 +97,11 @@ static void CreateDesktopShortcut(const FlavorInfo& fl, const std::wstring& exeP
     IShellLinkW* psl = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (LPVOID*)&psl))) {
         std::wstring desc = std::wstring(fl.productName) + L" - 免 UAC 秒开管理员终端";
+        // 图标优先用解压出的形态主题图标,失败回退 exe 自带图标
+        std::wstring icoPath = ExtractFlavorIcon(fl.flavor, exePath);
         psl->SetPath(exePath.c_str());
         psl->SetDescription(desc.c_str());
-        psl->SetIconLocation(exePath.c_str(), 0);
+        psl->SetIconLocation(icoPath.empty() ? exePath.c_str() : icoPath.c_str(), 0);
 
         IPersistFile* ppf = nullptr;
         if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, (LPVOID*)&ppf))) {
@@ -87,9 +137,11 @@ static void CreateStartMenuShortcut(const FlavorInfo& fl, const std::wstring& ex
     IShellLinkW* psl = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (LPVOID*)&psl))) {
         std::wstring desc = std::wstring(fl.productName) + L" - 免 UAC 秒开管理员终端";
+        // 图标优先用解压出的形态主题图标,失败回退 exe 自带图标
+        std::wstring icoPath = ExtractFlavorIcon(fl.flavor, exePath);
         psl->SetPath(exePath.c_str());
         psl->SetDescription(desc.c_str());
-        psl->SetIconLocation(exePath.c_str(), 0);
+        psl->SetIconLocation(icoPath.empty() ? exePath.c_str() : icoPath.c_str(), 0);
 
         IPersistFile* ppf = nullptr;
         if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, (LPVOID*)&ppf))) {
