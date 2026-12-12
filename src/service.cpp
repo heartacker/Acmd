@@ -5,8 +5,12 @@
 #include <sddl.h>
 #include <shlobj.h>
 #include <shlwapi.h>
-#include <lmaccess.h> // NetLocalGroupAddMembers / DelMembers(Grant 模式瞬时加组)
-#include <lmerr.h>    // NERR_Success
+#include <lmaccess.h>   // NetLocalGroupAddMembers / DelMembers(Grant 模式瞬时加组)
+#include <lmerr.h>      // NERR_Success
+#include <ntsecapi.h>   // LsaLogonUser / KERB_S4U_LOGON(Grant kUac 的 S4U 登录)
+#ifndef STATUS_SUCCESS
+#define STATUS_SUCCESS ((NTSTATUS)0x00000000L)
+#endif
 #include <thread>
 #include <vector>
 #include <filesystem>
@@ -16,6 +20,7 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "netapi32.lib")
+#pragma comment(lib, "secur32.lib") // LsaRegisterLogonProcess / LsaLogonUser
 
 namespace ACMD {
 
@@ -876,6 +881,118 @@ static void RevokeGrant(bool removeMembership) {
     DeleteFileW(GrantStateFilePath().c_str());
 }
 
+// ---------------------------------------------------------------------------
+// S4U 登录(Grant kUac 的令牌来源)
+// 背景:UAC 的管理员判定基于用户登录时的令牌快照,登录后再加组对 UAC 无效
+// (runas 仍会要管理员密码)。因此 kUac 不再走"客户端 runas 领牌",改为:
+// 服务端瞬时加组 → S4U 现造该用户的新令牌(组成员按 SAM 现算,即含管理员组;
+// S4U 属网络类登录,不做 UAC 拆分,管理员组为启用态)→ 立即撤组 → 用新令牌
+// 直接拉起终端。全程零 UAC、零密码,终端身份即用户本人。
+// 局限:S4U 令牌不含用户凭据,终端内访问域网络资源(共享/单点登录)可能受限,
+// 本地管理操作无碍。
+// ---------------------------------------------------------------------------
+static bool S4ULogonUser(const std::wstring& userName, const std::wstring& domainName, HANDLE* outPrimaryToken) {
+    *outPrimaryToken = nullptr;
+
+    // S4U 需要建立可信 LSA 连接(要求 SE_TCB_NAME,SYSTEM 服务天然具备)
+    HANDLE hLsa = nullptr;
+    LSA_STRING procName = {0};
+    procName.Buffer = const_cast<PCHAR>("ACMDService");
+    procName.Length = (USHORT)lstrlenA("ACMDService");
+    procName.MaximumLength = procName.Length + 1;
+    ULONG lsaMode = 0;
+    if (LsaRegisterLogonProcess(&procName, &hLsa, reinterpret_cast<PLSA_OPERATIONAL_MODE>(&lsaMode)) != STATUS_SUCCESS) {
+        return false;
+    }
+
+    ULONG kerbPackage = 0;
+    LSA_STRING pkgName = {0};
+    pkgName.Buffer = const_cast<PCHAR>("Kerberos");
+    pkgName.Length = (USHORT)lstrlenA("Kerberos");
+    pkgName.MaximumLength = pkgName.Length + 1;
+    bool ok = false;
+    HANDLE hToken = nullptr;
+    if (LsaLookupAuthenticationPackage(hLsa, &pkgName, &kerbPackage) == STATUS_SUCCESS) {
+        // Kerberos S4U:Upn=账户名,Realm=NetBIOS 域(本地账户=计算机名)
+        std::wstring upn = userName;
+        std::wstring realm = domainName;
+
+        KERB_S4U_LOGON s4u = {0};
+        s4u.MessageType = KerbS4ULogon;
+        s4u.ClientUpn.Buffer = (PWSTR)upn.c_str();
+        s4u.ClientUpn.Length = (USHORT)(upn.size() * sizeof(WCHAR));
+        s4u.ClientUpn.MaximumLength = s4u.ClientUpn.Length + sizeof(WCHAR);
+        s4u.ClientRealm.Buffer = (PWSTR)realm.c_str();
+        s4u.ClientRealm.Length = (USHORT)(realm.size() * sizeof(WCHAR));
+        s4u.ClientRealm.MaximumLength = s4u.ClientRealm.Length + sizeof(WCHAR);
+
+        LSA_STRING origin = {0};
+        origin.Buffer = const_cast<PCHAR>("ACMD Grant");
+        origin.Length = (USHORT)lstrlenA("ACMD Grant");
+        origin.MaximumLength = origin.Length + 1;
+
+        TOKEN_SOURCE src = {0};
+        memcpy(src.SourceName, "ACMDs4u ", sizeof(src.SourceName));
+        AllocateLocallyUniqueId(&src.SourceIdentifier);
+
+        PVOID profile = nullptr;
+        ULONG profileLen = 0;
+        LUID logonId = {0};
+        QUOTA_LIMITS quotas = {0};
+        NTSTATUS subStatus = 0;
+
+        NTSTATUS st = LsaLogonUser(
+            hLsa, &origin, Network, kerbPackage,
+            &s4u, sizeof(s4u),
+            nullptr, &src,
+            &profile, &profileLen, &logonId, &hToken, &quotas, &subStatus
+        );
+        if (profile) {
+            LsaFreeReturnBuffer(profile);
+        }
+        ok = (st == STATUS_SUCCESS && hToken != nullptr);
+    }
+
+    LsaDeregisterLogonProcess(hLsa);
+    if (!ok) {
+        if (hToken) {
+            CloseHandle(hToken);
+        }
+        return false;
+    }
+
+    // LsaLogonUser 返回的令牌统一复制为主令牌供 CreateProcessAsUserW 使用
+    HANDLE hPrimary = nullptr;
+    if (!DuplicateTokenEx(hToken, TOKEN_ALL_ACCESS, nullptr, SecurityImpersonation, TokenPrimary, &hPrimary)) {
+        CloseHandle(hToken);
+        return false;
+    }
+    CloseHandle(hToken);
+    *outPrimaryToken = hPrimary;
+    return true;
+}
+
+// 从用户令牌解析账户名/域并执行 S4U 登录
+static bool S4ULogonForToken(HANDLE hUserToken, HANDLE* outPrimaryToken) {
+    *outPrimaryToken = nullptr;
+
+    BYTE sidBuf[SECURITY_MAX_SID_SIZE] = {0};
+    DWORD need = 0;
+    if (!GetTokenInformation(hUserToken, TokenUser, sidBuf, sizeof(sidBuf), &need)) {
+        return false;
+    }
+    auto* tu = reinterpret_cast<TOKEN_USER*>(sidBuf);
+
+    WCHAR name[256] = {0};
+    WCHAR domain[256] = {0};
+    DWORD nameLen = 256, domainLen = 256;
+    SID_NAME_USE use;
+    if (!LookupAccountSidW(nullptr, tu->User.Sid, name, &nameLen, domain, &domainLen, &use)) {
+        return false;
+    }
+    return S4ULogonUser(name, domain, outPrimaryToken);
+}
+
 // 5 分钟看门狗:客户端回执丢失(崩溃/被杀)时兜底撤组
 static void GrantWatchdog(ULONGLONG armTick) {
     Sleep(5 * 60 * 1000);
@@ -1149,19 +1266,57 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
         std::wstring launchedTerm;
         DWORD errCode = 0;
 
-        // Grant(kUac):会话用户连提权链都没有管理员组 → 瞬时加组,回 740 让
-        // 客户端走 runas(UAC 按当前成员现算管理员令牌,策略 0 的机器全静默)。
-        // 客户端领牌成功后回执 kGrantDone 撤组;丢失回执由看门狗 5 分钟兜底。
+        // Grant(kUac·S4U 方案):会话用户连提权链都没有管理员组 → 服务端
+        // 瞬时加组 → S4U 现造该用户的新令牌(新登录会话按 SAM 现算组成员,即含
+        // 管理员组;网络类登录不做 UAC 拆分)→ 立即撤组 → 用新令牌直接拉终端。
+        // 全程零 UAC、零密码,终端身份即用户本人。
+        // S4U 需要域环境(KDC);本地账户/工作组机器上 S4U 不可用
+        // (STATUS_DIRECTORY_SERVICE_REQUIRED)→ 自动回退 kSystem 行为(SYSTEM 身份)。
+        // (v1 的"740+客户端 runas 领牌"方案已废弃:UAC 的管理员判定基于
+        //  登录时的令牌快照,登录后加组无效,runas 仍会索要管理员密码。)
         if (g_grantMode == GrantMode::kUac && SessionTokenNeedsGrant(hUserToken)) {
-            if (ArmGrant(hUserToken)) {
-                resp.success = FALSE;
-                resp.errorCode = ERROR_ELEVATION_REQUIRED;
-                wcsncpy_s(resp.launchedTerminal, L"Grant 已武装(等待客户端 runas 领牌)", _TRUNCATE);
+            HANDLE hS4u = nullptr;
+            bool armed = ArmGrant(hUserToken);
+            bool s4uOk = armed && S4ULogonForToken(hUserToken, &hS4u);
+            RevokeGrant(true); // 令牌已捕获组成员(或加组失败),立即撤组兜底
+            if (s4uOk) {
+                resp.success = LaunchElevatedWithToken(
+                    hS4u,
+                    sessionId,
+                    shellPath,
+                    req.terminalHost,
+                    req.execMode,
+                    customCmd,
+                    workDir,
+                    &launchedTerm,
+                    &errCode,
+                    false
+                );
+                resp.errorCode = errCode;
+                if (resp.success) {
+                    launchedTerm += L" (Grant·本人身份)";
+                }
+                CloseHandle(hS4u);
             } else {
-                resp.success = FALSE;
-                resp.errorCode = ERROR_ACCESS_DENIED;
-                wcsncpy_s(resp.launchedTerminal, L"Grant 加组失败", _TRUNCATE);
+                // S4U 不可用(非域环境)→ 回退 SYSTEM 身份,保证 Grant 依然可用
+                resp.success = LaunchElevatedWithToken(
+                    hUserToken,
+                    sessionId,
+                    shellPath,
+                    TerminalHost::kConsole,
+                    req.execMode,
+                    customCmd,
+                    workDir,
+                    &launchedTerm,
+                    &errCode,
+                    true
+                );
+                resp.errorCode = errCode;
+                if (resp.success) {
+                    launchedTerm += L" (Grant·SYSTEM 回退)";
+                }
             }
+            wcsncpy_s(resp.launchedTerminal, launchedTerm.c_str(), _TRUNCATE);
         } else {
             // Grant(kSystem):以服务自身 SYSTEM 令牌开终端(环境块仍按用户 Token)。
             // SYSTEM 上下文不解析用户 MSIX 别名,wt.exe 不可靠,强制 conhost 宿主。

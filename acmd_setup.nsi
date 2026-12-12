@@ -1,4 +1,4 @@
-﻿; ==============================================================================
+; ==============================================================================
 ; ACMD / APWSH Installer Script (NSIS 3.x)
 ; 同一份二进制,两种完全独立的形态:
 ;   acmd  -> ACMDService  (%ProgramFiles%\ACMD\acmd.exe)
@@ -95,7 +95,7 @@ Function FlavorPageCreate
     Pop $0
     ${NSD_CreateRadioButton} 0 96u 100% 12u "关闭(默认)"
     Pop $GrantOff
-    ${NSD_CreateRadioButton} 0 110u 100% 12u "kUac —— 经 UAC 拿管理员终端(域认证/文件归属正常)"
+    ${NSD_CreateRadioButton} 0 110u 100% 12u "kUac —— 免密拿'你本人身份'的管理员终端(需域环境;无域自动回退 SYSTEM)"
     Pop $GrantUac
     ${NSD_CreateRadioButton} 0 124u 100% 12u "kSystem —— 直接 SYSTEM 身份终端(零弹窗,域认证失效)"
     Pop $GrantSys
