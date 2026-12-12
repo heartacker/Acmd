@@ -16,7 +16,8 @@ bool Client::Launch(
     std::wstring* outLaunchedTerminal
 ) {
     // 1. 优先通过本形态的命名管道零 UAC 请求后台服务
-    if (LaunchViaPipe(flavor, terminalHost, execMode, customCommand, workingDirectory, outLaunchedTerminal)) {
+    bool grantArmed = false;
+    if (LaunchViaPipe(flavor, terminalHost, execMode, customCommand, workingDirectory, outLaunchedTerminal, &grantArmed)) {
         return true;
     }
 
@@ -26,14 +27,20 @@ bool Client::Launch(
             for (int i = 0; i < 10 && !Service::IsRunning(flavor); ++i) {
                 Sleep(300);
             }
-            if (LaunchViaPipe(flavor, terminalHost, execMode, customCommand, workingDirectory, outLaunchedTerminal)) {
+            if (LaunchViaPipe(flavor, terminalHost, execMode, customCommand, workingDirectory, outLaunchedTerminal, &grantArmed)) {
                 return true;
             }
         }
     }
 
-    // 3. 服务未安装或无法连接时,降级回退(带 UAC 弹窗)
-    return LaunchFallback(flavor, terminalHost, execMode, customCommand, workingDirectory, outLaunchedTerminal);
+    // 3. 服务未安装或无法连接时,降级回退(带 UAC 弹窗)。
+    //    Grant(kUac)模式下服务端已瞬时加组:runas 由 UAC 按当前成员现算管理员
+    //    令牌(策略 0 的机器全静默),领牌成功后回执服务端撤组。
+    bool launched = LaunchFallback(flavor, terminalHost, execMode, customCommand, workingDirectory, outLaunchedTerminal);
+    if (launched && grantArmed) {
+        SendGrantDone(flavor);
+    }
+    return launched;
 }
 
 bool Client::LaunchViaPipe(
@@ -42,7 +49,8 @@ bool Client::LaunchViaPipe(
     ExecMode execMode,
     const std::wstring& customCommand,
     const std::wstring& workingDirectory,
-    std::wstring* outLaunchedTerminal
+    std::wstring* outLaunchedTerminal,
+    bool* outGrantArmed
 ) {
     const FlavorInfo& fl = GetFlavorInfo(flavor);
 
@@ -97,11 +105,17 @@ bool Client::LaunchViaPipe(
     CloseHandle(hPipe);
 
     // 响应强校验:大小与 structSize 不匹配视为服务不可用
-    if (readOk && bytesRead == sizeof(resp) && resp.structSize == sizeof(resp) && resp.success) {
-        if (outLaunchedTerminal) {
-            *outLaunchedTerminal = resp.launchedTerminal;
+    if (readOk && bytesRead == sizeof(resp) && resp.structSize == sizeof(resp)) {
+        if (resp.success) {
+            if (outLaunchedTerminal) {
+                *outLaunchedTerminal = resp.launchedTerminal;
+            }
+            return true;
         }
-        return true;
+        // Grant(kUac)信号:服务端已瞬时加组,要求本客户端走 runas 领牌
+        if (resp.errorCode == ERROR_ELEVATION_REQUIRED && outGrantArmed) {
+            *outGrantArmed = true;
+        }
     }
 
     return false;
@@ -203,10 +217,152 @@ bool Client::ElevateSelfViaService(AppFlavor flavor, const std::wstring& argumen
 
     LaunchRequest req = {0};
     req.structSize = sizeof(req);
-    req.protocolVersion = kProtocolVersion;
+    req.protocolVersion = kSelfElevateProtocolVersion; // v3:自我提权只需 v3+,新老服务端通吃
     req.terminalHost = TerminalHost::kConsole;
     req.execMode = ExecMode::kSelfElevate;
     wcsncpy_s(req.customCommand, arguments.c_str(), _TRUNCATE);
+
+    DWORD bytesWritten = 0;
+    if (!WriteFile(hPipe, &req, sizeof(req), &bytesWritten, nullptr) || bytesWritten != sizeof(req)) {
+        CloseHandle(hPipe);
+        return false;
+    }
+
+    LaunchResponse resp = {0};
+    DWORD bytesRead = 0;
+    BOOL readOk = ReadFile(hPipe, &resp, sizeof(resp), &bytesRead, nullptr);
+    CloseHandle(hPipe);
+
+    return readOk && bytesRead == sizeof(resp) && resp.structSize == sizeof(resp) && resp.success;
+}
+
+// 经服务终端中继完成部署(安装/卸载)。
+// 背景:部分主机安全驱动(如 AliPaladin/AlibabaProtect)按"调用者镜像路径"
+// 拦截对受保护位置的写入——镜像位于用户可写路径的进程即使已提权,其
+// CopyFileW/OpenSCManager(CREATE_SERVICE) 也会被静默 ACCESS_DENIED,
+// 且其子进程同样被连坐。唯一可靠的载体是服务直接 spawn 的进程:
+// 服务镜像在安装目录(受信),spawn 出的 cmd.exe(系统目录镜像)整条
+// 谱系受信,可以完成部署与 SCM 操作。
+// 请求走 v2 终端协议(所有在线服务端均接受),命令为:
+//   安装:net stop <svc> 2>nul & copy /y <自身> <目标> && <目标> <形态> --install [附加参数]
+//   卸载:<目标> <形态> --uninstall(目标已在受信路径,无需复制)
+bool Client::DeployViaService(AppFlavor flavor, bool forInstall, const std::wstring& installExtraArgs) {
+    const FlavorInfo& fl = GetFlavorInfo(flavor);
+
+    std::wstring selfPath;
+    WCHAR selfBuf[MAX_PATH] = {0};
+    if (GetModuleFileNameW(nullptr, selfBuf, MAX_PATH) > 0) {
+        selfPath = selfBuf;
+    }
+    std::wstring targetExe = Service::GetDefaultInstallExePath(flavor);
+    std::wstring flavorFlag = (flavor == AppFlavor::kPowerShell) ? L"--pwsh" : L"--cmd";
+
+    WCHAR sysDir[MAX_PATH] = {0};
+    GetSystemDirectoryW(sysDir, MAX_PATH);
+    std::wstring cmdExe = std::wstring(sysDir) + L"\\cmd.exe";
+
+    std::wstring cmd;
+    if (forInstall) {
+        if (selfPath.empty()) {
+            return false;
+        }
+        // net stop 不因服务已停止而中断(& 连接);复制成功(&&)才继续执行安装
+        cmd = L"net stop " + std::wstring(fl.serviceName) + L" 2>nul & copy /y \""
+              + selfPath + L"\" \"" + targetExe + L"\" && \""
+              + targetExe + L"\" " + flavorFlag + L" --install";
+        if (!installExtraArgs.empty()) {
+            cmd += installExtraArgs; // 调用方传入的参数已带前导空格
+        }
+    } else {
+        cmd = L"\"" + targetExe + L"\" " + flavorFlag + L" --uninstall";
+    }
+
+    auto tryPipe = [&]() -> bool {
+        if (!WaitNamedPipeW(fl.pipeName, 500)) {
+            return false;
+        }
+        HANDLE hPipe = CreateFileW(
+            fl.pipeName,
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            0,
+            nullptr
+        );
+        if (hPipe == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+
+        LaunchRequest req = {0};
+        req.structSize = sizeof(req);
+        req.protocolVersion = kTerminalProtocolVersion; // v2:所有在线服务端均接受
+        req.terminalHost = TerminalHost::kConsole;      // 固定普通控制台,排除 wt 变量
+        req.execMode = ExecMode::kCloseAfterRun;        // cmd /c 执行完退出
+        wcsncpy_s(req.shellPath, cmdExe.c_str(), _TRUNCATE);
+        wcsncpy_s(req.customCommand, cmd.c_str(), _TRUNCATE);
+
+        DWORD bytesWritten = 0;
+        if (!WriteFile(hPipe, &req, sizeof(req), &bytesWritten, nullptr) || bytesWritten != sizeof(req)) {
+            CloseHandle(hPipe);
+            return false;
+        }
+
+        LaunchResponse resp = {0};
+        DWORD bytesRead = 0;
+        BOOL readOk = ReadFile(hPipe, &resp, sizeof(resp), &bytesRead, nullptr);
+        CloseHandle(hPipe);
+
+        return readOk && bytesRead == sizeof(resp) && resp.structSize == sizeof(resp) && resp.success;
+    };
+
+    if (tryPipe()) {
+        return true;
+    }
+
+    // 服务已安装但未运行:先拉起再重试(START 权限不受调用者路径防护限制)
+    if (Service::IsInstalled(flavor) && !Service::IsRunning(flavor)) {
+        if (Service::Start(flavor)) {
+            for (int i = 0; i < 10; ++i) {
+                if (WaitNamedPipeW(fl.pipeName, 300)) {
+                    break;
+                }
+                Sleep(300);
+            }
+            return tryPipe();
+        }
+    }
+
+    return false;
+}
+
+// Grant(kUac)回执(协议 v4):通知服务端 runas 领牌完成,撤销瞬时加组。
+// 尽力而为——失败不影响结果,服务端 5 分钟看门狗会兜底。
+bool Client::SendGrantDone(AppFlavor flavor) {    const FlavorInfo& fl = GetFlavorInfo(flavor);
+
+    if (!WaitNamedPipeW(fl.pipeName, 1000)) {
+        return false;
+    }
+
+    HANDLE hPipe = CreateFileW(
+        fl.pipeName,
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        nullptr,
+        OPEN_EXISTING,
+        0,
+        nullptr
+    );
+
+    if (hPipe == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    LaunchRequest req = {0};
+    req.structSize = sizeof(req);
+    req.protocolVersion = kProtocolVersion; // v4:kGrantDone 仅 v4 服务端接受
+    req.terminalHost = TerminalHost::kConsole;
+    req.execMode = ExecMode::kGrantDone;
 
     DWORD bytesWritten = 0;
     if (!WriteFile(hPipe, &req, sizeof(req), &bytesWritten, nullptr) || bytesWritten != sizeof(req)) {

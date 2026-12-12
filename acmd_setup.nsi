@@ -174,6 +174,11 @@ Function InstallAcmdFlavor
     CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"
     CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\Acmd.lnk" "$PROGRAMFILES64\ACMD\acmd.exe" "" "$PROGRAMFILES64\ACMD\acmd.exe" 0
     CreateShortcut "$DESKTOP\Acmd.lnk" "$PROGRAMFILES64\ACMD\acmd.exe" "" "$PROGRAMFILES64\ACMD\acmd.exe" 0
+
+    ; 清理旧版安装器遗留的开始菜单条目:
+    ; "卸载"入口指向 uninstall.exe(需管理员),开始菜单搜索 acmd 时会命中,标准用户误点即弹管理员密码框
+    Delete "$SMPROGRAMS\${PRODUCT_NAME}\卸载 ${PRODUCT_NAME}.lnk"
+    Delete "$SMPROGRAMS\${PRODUCT_NAME}\ACMD (Admit Command).lnk"
 FunctionEnd
 
 ; ------------------------------------------------------------------------------

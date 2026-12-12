@@ -5,6 +5,8 @@
 #include <sddl.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <lmaccess.h> // NetLocalGroupAddMembers / DelMembers(Grant 模式瞬时加组)
+#include <lmerr.h>    // NERR_Success
 #include <thread>
 #include <vector>
 #include <filesystem>
@@ -13,6 +15,7 @@
 #pragma comment(lib, "userenv.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "version.lib")
+#pragma comment(lib, "netapi32.lib")
 
 namespace ACMD {
 
@@ -354,7 +357,30 @@ static void ApplyServiceMetadata(SC_HANDLE service, const FlavorInfo& fl) {
 // 安装 / 卸载
 // ---------------------------------------------------------------------------
 
-bool Service::Install(AppFlavor flavor) {
+// Grant 模式的服务启动参数后缀(写入 binPath,sc qc 一眼可见,绝不藏注册表)
+static std::wstring GrantModeServiceArgs(GrantMode grantMode) {
+    switch (grantMode) {
+        case GrantMode::kUac:
+            return L" -grant";
+        case GrantMode::kSystem:
+            return L" -grantsystem";
+        default:
+            return L"";
+    }
+}
+
+// 安装成功提示里附加 Grant 模式的醒目警告(开启即等于自开本地提权后门)
+static std::wstring GrantModeWarningSuffix(GrantMode grantMode) {
+    if (grantMode == GrantMode::kOff) {
+        return L"";
+    }
+    if (grantMode == GrantMode::kUac) {
+        return L"\n\n⚠ Grant 模式已开启(--grant-admin):\n标准用户将被瞬时加组以获得管理员终端——\n这等同于本地提权后门,任何以该用户身份运行的程序\n(包括恶意软件)都可借道。仅限自有受控机器使用!";
+    }
+    return L"\n\n⚠ Grant 模式已开启(--grant-admin=system):\n标准用户将获得 SYSTEM 身份的终端——\n这等同于本地提权后门,且终端内文件归属/域认证均按 SYSTEM 计。\n仅限自有受控机器使用!";
+}
+
+bool Service::Install(AppFlavor flavor, GrantMode grantMode) {
     const FlavorInfo& fl = GetFlavorInfo(flavor);
 
     WCHAR currentModulePath[MAX_PATH] = {0};
@@ -367,7 +393,7 @@ bool Service::Install(AppFlavor flavor) {
     std::wstring targetDir = GetDefaultInstallDir(flavor);
     std::wstring targetExe = GetDefaultInstallExePath(flavor);
 
-    SC_HANDLE scManager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
+    SC_HANDLE scManager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
     if (!scManager) {
         return false;
     }
@@ -420,7 +446,7 @@ bool Service::Install(AppFlavor flavor) {
             CopyFileW(currentExe.c_str(), targetExe.c_str(), FALSE);
         }
 
-        std::wstring binPath = L"\"" + targetExe + L"\" -service";
+        std::wstring binPath = L"\"" + targetExe + L"\" -service" + GrantModeServiceArgs(grantMode);
         ChangeServiceConfigW(
             service,
             SERVICE_WIN32_OWN_PROCESS,
@@ -443,7 +469,8 @@ bool Service::Install(AppFlavor flavor) {
         Start(flavor);
         CreateDesktopShortcut(fl, targetExe);
         CreateStartMenuShortcut(fl, targetExe);
-        std::wstring msg = L"" + std::wstring(fl.productName) + L" 服务已成功更新并启动!\n当前版本: " + currentVerStr;
+        std::wstring msg = L"" + std::wstring(fl.productName) + L" 服务已成功更新并启动!\n当前版本: " + currentVerStr +
+                           GrantModeWarningSuffix(grantMode);
         MessageBoxW(nullptr, msg.c_str(), L"ACMD 服务更新成功", MB_ICONINFORMATION | MB_OK);
         return true;
     }
@@ -456,7 +483,7 @@ bool Service::Install(AppFlavor flavor) {
 
     AddDirToSystemPathIfMissing(targetDir);
 
-    std::wstring binPath = L"\"" + targetExe + L"\" -service";
+    std::wstring binPath = L"\"" + targetExe + L"\" -service" + GrantModeServiceArgs(grantMode);
 
     service = CreateServiceW(
         scManager,
@@ -489,7 +516,8 @@ bool Service::Install(AppFlavor flavor) {
     CreateStartMenuShortcut(fl, targetExe);
     std::wstring msg = L"" + std::wstring(fl.productName) + L" 服务已成功安装至 " + targetDir + L" 并已启动!\n" +
                        L"现在直接在任意终端运行 " + std::wstring(fl.exeName) + L" 或双击桌面 " +
-                       std::wstring(fl.shortcutName) + L" 图标即可秒开管理员终端。";
+                       std::wstring(fl.shortcutName) + L" 图标即可秒开管理员终端。" +
+                       GrantModeWarningSuffix(grantMode);
     MessageBoxW(nullptr, msg.c_str(), L"ACMD 安装成功", MB_ICONINFORMATION | MB_OK);
     return true;
 }
@@ -498,7 +526,7 @@ bool Service::Uninstall(AppFlavor flavor) {
     const FlavorInfo& fl = GetFlavorInfo(flavor);
     Stop(flavor);
 
-    SC_HANDLE scManager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
+    SC_HANDLE scManager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scManager) {
         return false;
     }
@@ -519,8 +547,9 @@ bool Service::Uninstall(AppFlavor flavor) {
 // 服务主体
 // ---------------------------------------------------------------------------
 
-void Service::RunService(AppFlavor flavor) {
+void Service::RunService(AppFlavor flavor, GrantMode grantMode) {
     g_flavor = flavor;
+    g_grantMode = grantMode;
     const FlavorInfo& fl = GetFlavorInfo(flavor);
 
     WCHAR serviceName[64] = {0};
@@ -621,7 +650,14 @@ void Service::SetSvcStatus(DWORD dwCurrentState, DWORD dwWin32ExitCode, DWORD dw
     SetServiceStatus(g_svcStatusHandle, &g_svcStatus);
 }
 
+// 前置声明:Grant 机制区段定义在 CreateProcessInSession 之前,SvcRun 在更早处使用
+static void GrantSelfHeal();
+
 void Service::SvcRun() {
+    // Grant(kUac)自愈:上次服务进程若在武装窗口内崩溃,状态文件会残留——
+    // 启动即补撤组(幂等,普通安装无状态文件时零开销)
+    GrantSelfHeal();
+
     std::thread pipeThread(PipeServerLoop);
 
     // 等待服务停止事件
@@ -717,12 +753,225 @@ void Service::PipeServerLoop() {
 }
 
 // ---------------------------------------------------------------------------
+// Grant 模式(kUac / kSystem):标准用户的"你的名字+管理员章"工牌生产线
+//
+// kUac:    瞬时把请求用户加入本地管理员组 → 回 740 让客户端走 runas,
+//          UAC 按当前组成员现算令牌(L0047 案已实证)→ 客户端回执 kGrantDone 撤组。
+// kSystem: 不碰组成员,直接用服务自身 SYSTEM 令牌开终端(身份为 SYSTEM)。
+//
+// 自愈:加组即写状态文件(<exe>.grant.state);撤组删除;服务启动时发现残留
+// → 补撤组。客户端回执丢失/崩溃 → 5 分钟看门狗兜底撤组。武装窗口因此至多
+// 存留"领牌耗时 + 5 分钟",绝不长期驻留。
+// ---------------------------------------------------------------------------
+
+// 管理员组的规范名(按 Well-Known SID 反查,兼容任何语言的系统)
+static bool GetAdministratorsGroupName(std::wstring* outName) {
+    BYTE sidBuf[SECURITY_MAX_SID_SIZE];
+    DWORD sidSize = sizeof(sidBuf);
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, (PSID)sidBuf, &sidSize)) {
+        return false;
+    }
+    WCHAR name[256] = {0};
+    DWORD nameLen = 256;
+    WCHAR domain[256] = {0};
+    DWORD domainLen = 256;
+    SID_NAME_USE use = SidTypeGroup;
+    if (!LookupAccountSidW(nullptr, (PSID)sidBuf, name, &nameLen, domain, &domainLen, &use)) {
+        return false;
+    }
+    *outName = name;
+    return true;
+}
+
+// Token 组列表中是否携带管理员组(含 deny-only——过滤令牌也算管理员谱系)
+static bool TokenHasAdminGroup(HANDLE hToken) {
+    BYTE adminSidBuf[SECURITY_MAX_SID_SIZE];
+    DWORD adminSidSize = sizeof(adminSidBuf);
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, (PSID)adminSidBuf, &adminSidSize)) {
+        return false;
+    }
+
+    DWORD len = 0;
+    GetTokenInformation(hToken, TokenGroups, nullptr, 0, &len);
+    if (len == 0) {
+        return false;
+    }
+    std::vector<BYTE> buf(len);
+    if (!GetTokenInformation(hToken, TokenGroups, buf.data(), len, &len)) {
+        return false;
+    }
+    auto* groups = reinterpret_cast<TOKEN_GROUPS*>(buf.data());
+    for (DWORD i = 0; i < groups->GroupCount; ++i) {
+        if (EqualSid(groups->Groups[i].Sid, (PSID)adminSidBuf)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 会话用户经 TokenLinkedToken 提权链后是否仍无管理员(= Grant 模式的适用对象)
+static bool SessionTokenNeedsGrant(HANDLE hUserToken) {
+    TOKEN_LINKED_TOKEN linked = {0};
+    DWORD retLen = 0;
+    HANDLE hCheck = hUserToken;
+    if (GetTokenInformation(hUserToken, TokenLinkedToken, &linked, sizeof(linked), &retLen) && linked.LinkedToken) {
+        hCheck = linked.LinkedToken;
+    }
+    bool hasAdmin = TokenHasAdminGroup(hCheck);
+    if (hCheck != hUserToken) {
+        CloseHandle(hCheck);
+    }
+    return !hasAdmin;
+}
+
+// Grant 武装状态(进程内;跨重启自愈靠状态文件)
+static SRWLOCK g_grantLock = SRWLOCK_INIT;
+static PSID g_grantedSid = nullptr;   // LocalAlloc,武装期间持有
+static ULONGLONG g_grantArmTick = 0;  // GetTickCount64,看门狗按它判定是否仍属本轮武装
+
+static std::wstring GrantStateFilePath() {
+    WCHAR path[MAX_PATH] = {0};
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    return std::wstring(path) + L".grant.state";
+}
+
+static void GrantWriteStateFile(PSID sid) {
+    LPWSTR sddl = nullptr;
+    if (ConvertSidToStringSidW(sid, &sddl)) {
+        HANDLE h = CreateFileW(GrantStateFilePath().c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(h, sddl, (DWORD)((wcslen(sddl) + 1) * sizeof(WCHAR)), &written, nullptr);
+            CloseHandle(h);
+        }
+        LocalFree(sddl);
+    }
+}
+
+static void GrantRemoveFromAdmins(PSID sid) {
+    std::wstring groupName;
+    if (!GetAdministratorsGroupName(&groupName)) {
+        return;
+    }
+    LOCALGROUP_MEMBERS_INFO_0 member = {0};
+    member.lgrmi0_sid = sid;
+    NetLocalGroupDelMembers(nullptr, (LPWSTR)groupName.c_str(), 0, (LPBYTE)&member, 1);
+}
+
+// 撤组(幂等):客户端回执 / 看门狗超时 / 服务启动自愈共用
+static void RevokeGrant(bool removeMembership) {
+    AcquireSRWLockExclusive(&g_grantLock);
+    PSID sid = g_grantedSid;
+    g_grantedSid = nullptr;
+    ReleaseSRWLockExclusive(&g_grantLock);
+
+    if (!sid) {
+        return;
+    }
+    if (removeMembership) {
+        GrantRemoveFromAdmins(sid);
+    }
+    LocalFree(sid);
+    DeleteFileW(GrantStateFilePath().c_str());
+}
+
+// 5 分钟看门狗:客户端回执丢失(崩溃/被杀)时兜底撤组
+static void GrantWatchdog(ULONGLONG armTick) {
+    Sleep(5 * 60 * 1000);
+    AcquireSRWLockExclusive(&g_grantLock);
+    bool stillArmed = (g_grantedSid != nullptr && g_grantArmTick == armTick);
+    ReleaseSRWLockExclusive(&g_grantLock);
+    if (stillArmed) {
+        RevokeGrant(true);
+    }
+}
+
+// 瞬时武装:把会话用户加入本地管理员组。并发请求只延长窗口,不重复加组。
+static bool ArmGrant(HANDLE hUserToken) {
+    AcquireSRWLockExclusive(&g_grantLock);
+    if (g_grantedSid) {
+        g_grantArmTick = GetTickCount64();
+        ULONGLONG tick = g_grantArmTick;
+        ReleaseSRWLockExclusive(&g_grantLock);
+        std::thread(GrantWatchdog, tick).detach();
+        return true;
+    }
+    ReleaseSRWLockExclusive(&g_grantLock);
+
+    // 提取用户 SID(Service::GetTokenUserSid 是私有成员,此处用本地实现)
+    DWORD len = 0;
+    GetTokenInformation(hUserToken, TokenUser, nullptr, 0, &len);
+    if (len == 0) {
+        return false;
+    }
+    std::vector<BYTE> userBuf(len);
+    if (!GetTokenInformation(hUserToken, TokenUser, userBuf.data(), len, &len)) {
+        return false;
+    }
+    auto* user = reinterpret_cast<TOKEN_USER*>(userBuf.data());
+    DWORD sidLen = GetLengthSid(user->User.Sid);
+    PSID sid = (PSID)LocalAlloc(LPTR, sidLen);
+    if (!sid || !CopySid(sidLen, sid, user->User.Sid)) {
+        if (sid) LocalFree(sid);
+        return false;
+    }
+
+    std::wstring groupName;
+    if (!GetAdministratorsGroupName(&groupName)) {
+        LocalFree(sid);
+        return false;
+    }
+
+    LOCALGROUP_MEMBERS_INFO_0 member = {0};
+    member.lgrmi0_sid = sid;
+    NET_API_STATUS st = NetLocalGroupAddMembers(nullptr, (LPWSTR)groupName.c_str(), 0, (LPBYTE)&member, 1);
+    if (st != NERR_Success && st != ERROR_MEMBER_IN_ALIAS) {
+        LocalFree(sid);
+        return false;
+    }
+
+    GrantWriteStateFile(sid);
+
+    AcquireSRWLockExclusive(&g_grantLock);
+    g_grantedSid = sid;
+    g_grantArmTick = GetTickCount64();
+    ULONGLONG tick = g_grantArmTick;
+    ReleaseSRWLockExclusive(&g_grantLock);
+
+    std::thread(GrantWatchdog, tick).detach();
+    return true;
+}
+
+// 服务启动自愈:上次进程在武装窗口内崩溃 → 状态文件残留 → 补撤组(幂等)
+static void GrantSelfHeal() {
+    std::wstring stateFile = GrantStateFilePath();
+    HANDLE h = CreateFileW(stateFile.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    WCHAR buf[256] = {0};
+    DWORD bytesRead = 0;
+    ReadFile(h, buf, sizeof(buf) - sizeof(WCHAR), &bytesRead, nullptr);
+    CloseHandle(h);
+
+    PSID sid = nullptr;
+    if (ConvertStringSidToSidW(buf, &sid)) {
+        GrantRemoveFromAdmins(sid);
+        LocalFree(sid);
+    }
+    DeleteFileW(stateFile.c_str());
+}
+
+// ---------------------------------------------------------------------------
 // 进程创建辅助:Linked Token → Primary Token → 绑定目标会话 → CreateProcessAsUserW
 // (终端提权启动与自我提权重启共用同一套 Token 机制)
 // ---------------------------------------------------------------------------
 
 static bool CreateProcessInSession(
-    HANDLE hUserToken,
+    HANDLE hProcessToken,   // 进程身份令牌(走 TokenLinkedToken 提权链)
+    HANDLE hEnvToken,       // 环境块来源令牌(kSystem 模式下传用户 Token,保证 USERPROFILE 等指向用户)
     DWORD sessionId,
     const std::wstring& cmdLine,
     const std::wstring& workingDirectory,
@@ -732,29 +981,29 @@ static bool CreateProcessInSession(
     TOKEN_LINKED_TOKEN linkedToken = {0};
     DWORD retLen = 0;
     HANDLE hTargetToken = nullptr;
-    if (GetTokenInformation(hUserToken, TokenLinkedToken, &linkedToken, sizeof(linkedToken), &retLen) && linkedToken.LinkedToken) {
+    if (GetTokenInformation(hProcessToken, TokenLinkedToken, &linkedToken, sizeof(linkedToken), &retLen) && linkedToken.LinkedToken) {
         hTargetToken = linkedToken.LinkedToken;
     } else {
-        hTargetToken = hUserToken;
+        hTargetToken = hProcessToken;
     }
 
     // 2. 复制为 Primary Token
     HANDLE hPrimaryToken = nullptr;
     if (!DuplicateTokenEx(hTargetToken, TOKEN_ALL_ACCESS, nullptr, SecurityImpersonation, TokenPrimary, &hPrimaryToken)) {
         if (outErrorCode) *outErrorCode = GetLastError();
-        if (hTargetToken != hUserToken) CloseHandle(hTargetToken);
+        if (hTargetToken != hProcessToken) CloseHandle(hTargetToken);
         return false;
     }
-    if (hTargetToken != hUserToken) {
+    if (hTargetToken != hProcessToken) {
         CloseHandle(hTargetToken);
     }
 
     // 3. 绑定目标桌面会话
     SetTokenInformation(hPrimaryToken, TokenSessionId, &sessionId, sizeof(sessionId));
 
-    // 4. 创建对应用户环境块
+    // 4. 创建环境块(按环境令牌;kSystem 模式下进程是 SYSTEM 但环境仍是用户的)
     LPVOID pEnv = nullptr;
-    CreateEnvironmentBlock(&pEnv, hPrimaryToken, FALSE);
+    CreateEnvironmentBlock(&pEnv, hEnvToken, FALSE);
 
     // 5. 交互桌面 + CreateProcessAsUserW 零 UAC 拉起
     STARTUPINFOW si = { sizeof(si) };
@@ -833,7 +1082,7 @@ static bool RelaunchClientElevated(
         *outLaunchedExe = clientExe;
     }
 
-    return CreateProcessInSession(hUserToken, sessionId, cmdLine, std::wstring(), outErrorCode);
+    return CreateProcessInSession(hUserToken, hUserToken, sessionId, cmdLine, std::wstring(), outErrorCode);
 }
 
 void Service::HandlePipeConnection(HANDLE hPipe) {
@@ -868,12 +1117,15 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
     LaunchResponse resp = {0};
     resp.structSize = sizeof(resp);
 
-    // 3. 协议强校验:结构大小必须匹配;版本接受 v2(终端启动)与 v3(自我提权)。
-    //    自我提权模式仅在 v3 请求上放行(v2 客户端不可能合法携带该值)。
+    // 3. 协议强校验:结构大小必须匹配;版本接受 v2(终端)/ v3(自我提权)/ v4(Grant 回执)。
+    //    专用模式按各自最低版本放行,防止旧版客户端意外携带新语义。
     bool selfElevate = (req.execMode == ExecMode::kSelfElevate);
-    bool versionOk = (req.protocolVersion == kTerminalProtocolVersion || req.protocolVersion == kProtocolVersion);
-    if (req.structSize != sizeof(LaunchRequest) || !versionOk ||
-        (selfElevate && req.protocolVersion != kProtocolVersion)) {
+    bool grantDone = (req.execMode == ExecMode::kGrantDone);
+    DWORD reqVer = req.protocolVersion;
+    bool versionOk = (reqVer == kTerminalProtocolVersion || reqVer == kSelfElevateProtocolVersion || reqVer == kProtocolVersion);
+    bool modeVersionOk = (!selfElevate || reqVer >= kSelfElevateProtocolVersion) &&
+                         (!grantDone || reqVer >= kProtocolVersion);
+    if (req.structSize != sizeof(LaunchRequest) || !versionOk || !modeVersionOk) {
         resp.success = FALSE;
         resp.errorCode = ERROR_INVALID_PARAMETER;
     } else if (selfElevate) {
@@ -883,6 +1135,12 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
         resp.success = RelaunchClientElevated(hPipe, hUserToken, sessionId, req.customCommand, &launchedExe, &errCode);
         resp.errorCode = errCode;
         wcsncpy_s(resp.launchedTerminal, launchedExe.c_str(), _TRUNCATE);
+    } else if (grantDone) {
+        // 4a-2. Grant(kUac)回执:客户端 runas 领牌完成,撤销瞬时加组(幂等;
+        //       未收到时由 5 分钟看门狗兜底)
+        RevokeGrant(true);
+        resp.success = TRUE;
+        resp.errorCode = ERROR_SUCCESS;
     } else {
         // 4b. 终端提权启动
         std::wstring customCmd = req.customCommand;
@@ -891,19 +1149,38 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
         std::wstring launchedTerm;
         DWORD errCode = 0;
 
-        resp.success = LaunchElevatedWithToken(
-            hUserToken,
-            sessionId,
-            shellPath,
-            req.terminalHost,
-            req.execMode,
-            customCmd,
-            workDir,
-            &launchedTerm,
-            &errCode
-        );
-        resp.errorCode = errCode;
-        wcsncpy_s(resp.launchedTerminal, launchedTerm.c_str(), _TRUNCATE);
+        // Grant(kUac):会话用户连提权链都没有管理员组 → 瞬时加组,回 740 让
+        // 客户端走 runas(UAC 按当前成员现算管理员令牌,策略 0 的机器全静默)。
+        // 客户端领牌成功后回执 kGrantDone 撤组;丢失回执由看门狗 5 分钟兜底。
+        if (g_grantMode == GrantMode::kUac && SessionTokenNeedsGrant(hUserToken)) {
+            if (ArmGrant(hUserToken)) {
+                resp.success = FALSE;
+                resp.errorCode = ERROR_ELEVATION_REQUIRED;
+                wcsncpy_s(resp.launchedTerminal, L"Grant 已武装(等待客户端 runas 领牌)", _TRUNCATE);
+            } else {
+                resp.success = FALSE;
+                resp.errorCode = ERROR_ACCESS_DENIED;
+                wcsncpy_s(resp.launchedTerminal, L"Grant 加组失败", _TRUNCATE);
+            }
+        } else {
+            // Grant(kSystem):以服务自身 SYSTEM 令牌开终端(环境块仍按用户 Token)。
+            // SYSTEM 上下文不解析用户 MSIX 别名,wt.exe 不可靠,强制 conhost 宿主。
+            bool grantSystem = (g_grantMode == GrantMode::kSystem && SessionTokenNeedsGrant(hUserToken));
+            resp.success = LaunchElevatedWithToken(
+                hUserToken,
+                sessionId,
+                shellPath,
+                grantSystem ? TerminalHost::kConsole : req.terminalHost,
+                req.execMode,
+                customCmd,
+                workDir,
+                &launchedTerm,
+                &errCode,
+                grantSystem
+            );
+            resp.errorCode = errCode;
+            wcsncpy_s(resp.launchedTerminal, launchedTerm.c_str(), _TRUNCATE);
+        }
     }
 
     CloseHandle(hUserToken);
@@ -1101,7 +1378,8 @@ bool Service::LaunchElevatedWithToken(
     const std::wstring& customCommand,
     const std::wstring& workingDirectory,
     std::wstring* outLaunchedTerminal,
-    DWORD* outErrorCode
+    DWORD* outErrorCode,
+    bool useServiceToken
 ) {
     // 5. shell 路径:客户端在用户会话解析的完整路径优先(能看到用户级 pwsh),
     //    无效时在本服务上下文重新解析(含 pwsh → powershell → cmd 回退链)
@@ -1131,8 +1409,24 @@ bool Service::LaunchElevatedWithToken(
         *outLaunchedTerminal = terminalName;
     }
 
+    if (useServiceToken) {
+        // Grant(kSystem):以服务自身 SYSTEM 令牌创建进程(提权链对 SYSTEM Token
+        // 无意义,CreateProcessInSession 会直接用原令牌),环境块仍按用户 Token 构建
+        HANDLE hSvcToken = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &hSvcToken)) {
+            if (outErrorCode) *outErrorCode = GetLastError();
+            return false;
+        }
+        bool ok = CreateProcessInSession(hSvcToken, hUserToken, sessionId, cmdLine, workingDirectory, outErrorCode);
+        CloseHandle(hSvcToken);
+        if (ok && outLaunchedTerminal) {
+            *outLaunchedTerminal += L" (SYSTEM 身份)";
+        }
+        return ok;
+    }
+
     // Linked Token → Primary Token → 绑定会话 → CreateProcessAsUserW 零 UAC 拉起
-    return CreateProcessInSession(hUserToken, sessionId, cmdLine, workingDirectory, outErrorCode);
+    return CreateProcessInSession(hUserToken, hUserToken, sessionId, cmdLine, workingDirectory, outErrorCode);
 }
 
 } // namespace ACMD

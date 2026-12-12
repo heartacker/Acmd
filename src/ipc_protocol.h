@@ -4,19 +4,24 @@
 namespace ACMD {
 
 // ---------------------------------------------------------------------------
-// 命名管道协议(v3)
+// 命名管道协议(v4)
 // 客户端与服务端同二进制发布;请求与响应均携带 structSize + protocolVersion,
 // 服务端强校验,不匹配一律拒绝执行(客户端随后降级走 runas 回退)。
 //
 // 版本兼容矩阵:
-//   v2 —— 终端启动子集(Client::LaunchViaPipe 使用):v2 / v3 服务端均接受
-//   v3 —— 新增自我提权通道(ExecMode::kSelfElevate):仅 v3 服务端接受;
-//         旧服务端按版本不匹配拒绝,客户端自动回退 ICMLuaUtil / runas
+//   v2 —— 终端启动子集(Client::LaunchViaPipe 使用):v2 / v3 / v4 服务端均接受
+//   v3 —— 自我提权通道(ExecMode::kSelfElevate):v3 / v4 服务端接受
+//   v4 —— Grant 回执(ExecMode::kGrantDone):仅 v4 服务端接受
 // 请求结构体尺寸自 v2 起保持不变,新旧版本可安全互相拒绝而非错读。
+//
+// Grant 模式(kUac)信号约定:服务端瞬时加组后以 success=FALSE +
+// errorCode=ERROR_ELEVATION_REQUIRED(740) 回应,客户端转走 runas 兜底
+// (UAC 按当前组成员现算管理员令牌),成功后发 kGrantDone 通知服务端撤组。
 // ---------------------------------------------------------------------------
 
-static inline constexpr DWORD kProtocolVersion = 3;         // 当前协议版本(v3)
-static inline constexpr DWORD kTerminalProtocolVersion = 2; // 终端启动子集(向后兼容 v2 服务端)
+static inline constexpr DWORD kProtocolVersion = 4;              // 当前协议版本(v4)
+static inline constexpr DWORD kTerminalProtocolVersion = 2;      // 终端启动子集(向后兼容 v2 服务端)
+static inline constexpr DWORD kSelfElevateProtocolVersion = 3;   // 自我提权子集(向后兼容 v3 服务端)
 
 // customCommand 缓冲区容量(含结尾 NUL 的数组长度)
 static inline constexpr DWORD kMaxCustomCommand = 2048;
@@ -35,8 +40,11 @@ enum class ExecMode : DWORD {
     kKeepAfterRun = 2,  // 执行完保留(cmd /k、pwsh -NoExit -Command)
     // v3 自我提权通道:服务以管理员权限重启调用方自身的 exe,
     // customCommand 作为重启参数(acmd --install/--update 零 UAC 自我更新)。
-    // 仅在 protocolVersion == v3 的请求上合法;服务端对 v2 请求携带该值一律拒绝。
-    kSelfElevate = 3
+    // 仅在 protocolVersion >= v3 的请求上合法;服务端对 v2 请求携带该值一律拒绝。
+    kSelfElevate = 3,
+    // v4 Grant 回执:客户端在 runas 领牌成功后通知服务端撤销瞬时加组。
+    // 仅在 protocolVersion >= v4 的请求上合法;负载字段全部忽略。
+    kGrantDone = 4
 };
 
 // 服务自定义控制码:让服务按自身形态直接拉起一个管理员终端
