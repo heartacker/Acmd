@@ -1,4 +1,4 @@
-; ==============================================================================
+﻿; ==============================================================================
 ; ACMD / APWSH Installer Script (NSIS 3.x)
 ; 同一份二进制,两种完全独立的形态:
 ;   acmd  -> ACMDService  (%ProgramFiles%\ACMD\acmd.exe)
@@ -29,6 +29,11 @@ SetCompressor /SOLID lzma
 Var InstCmd
 Var InstPwsh
 Var LaunchTarget
+Var GrantOff
+Var GrantUac
+Var GrantSys
+Var GrantSel
+Var GrantSuffix
 
 Name "${PRODUCT_FULL_NAME}"
 OutFile "acmd_setup.exe"
@@ -85,6 +90,16 @@ Function FlavorPageCreate
     ${NSD_CreateCheckbox} 0 48u 100% 12u "apwsh —— 秒开管理员 PowerShell (pwsh 习惯: -Command / -NoExit / -File)"
     Pop $InstPwsh
 
+    ; Grant 模式选择(标准用户免密提权;⚠ 等同本地提权后门,仅限自有受控机器)
+    ${NSD_CreateLabel} 0 72u 100% 24u "Grant 模式 —— 让标准用户也能免密开高权限终端(⚠ 等同本地提权后门,仅限自有受控机器):"
+    Pop $0
+    ${NSD_CreateRadioButton} 0 96u 100% 12u "关闭(默认)"
+    Pop $GrantOff
+    ${NSD_CreateRadioButton} 0 110u 100% 12u "kUac —— 经 UAC 拿管理员终端(域认证/文件归属正常)"
+    Pop $GrantUac
+    ${NSD_CreateRadioButton} 0 124u 100% 12u "kSystem —— 直接 SYSTEM 身份终端(零弹窗,域认证失效)"
+    Pop $GrantSys
+
     ; 默认勾选 acmd;返回本页时恢复上次选择
     ${If} $InstCmd == ""
         StrCpy $InstCmd 1
@@ -97,6 +112,18 @@ Function FlavorPageCreate
     ${EndIf}
     ${If} $InstPwsh == 1
         ${NSD_Check} $InstPwsh
+    ${EndIf}
+
+    ; Grant 默认 kSystem(用户指定);返回本页时恢复上次选择
+    ${If} $GrantSel == ""
+        StrCpy $GrantSel 2
+    ${EndIf}
+    ${If} $GrantSel == 0
+        ${NSD_Check} $GrantOff
+    ${ElseIf} $GrantSel == 1
+        ${NSD_Check} $GrantUac
+    ${Else}
+        ${NSD_Check} $GrantSys
     ${EndIf}
 
     nsDialogs::Show
@@ -112,6 +139,20 @@ Function FlavorPageLeave
     ${EndIf}
     StrCpy $InstCmd $1
     StrCpy $InstPwsh $2
+
+    ${NSD_GetState} $GrantOff $3
+    ${NSD_GetState} $GrantUac $4
+    ${NSD_GetState} $GrantSys $5
+    ${If} $3 == 1
+        StrCpy $GrantSel 0
+        StrCpy $GrantSuffix ""
+    ${ElseIf} $4 == 1
+        StrCpy $GrantSel 1
+        StrCpy $GrantSuffix " -grant"
+    ${Else}
+        StrCpy $GrantSel 2
+        StrCpy $GrantSuffix " -grantsystem"
+    ${EndIf}
 FunctionEnd
 
 ; ------------------------------------------------------------------------------
@@ -163,7 +204,7 @@ Function InstallAcmdFlavor
     File "bin\x64\Release\acmd.exe"
 
     DetailPrint "正在注册 ACMDService 系统服务..."
-    nsExec::Exec 'sc create ACMDService binPath= "\"$PROGRAMFILES64\ACMD\acmd.exe\" -service" start= auto DisplayName= "ACMD (Admit Command) Service"'
+    nsExec::Exec 'sc create ACMDService binPath= "\"$PROGRAMFILES64\ACMD\acmd.exe\" -service$GrantSuffix" start= auto DisplayName= "ACMD (Admit Command) Service"'
     nsExec::Exec 'sc description ACMDService "ACMD Service: Zero-UAC Elevated CMD Terminal Provider"'
     nsExec::Exec 'sc failure ACMDService reset= 86400 actions= restart/5000/restart/5000/restart/5000'
     nsExec::Exec 'sc start ACMDService'
@@ -195,7 +236,7 @@ Function InstallApwshFlavor
     File /oname=apwsh.exe "bin\x64\Release\acmd.exe"
 
     DetailPrint "正在注册 APWSHService 系统服务..."
-    nsExec::Exec 'sc create APWSHService binPath= "\"$PROGRAMFILES64\APWSH\apwsh.exe\" -service" start= auto DisplayName= "APWSH (Admin PowerShell) Service"'
+    nsExec::Exec 'sc create APWSHService binPath= "\"$PROGRAMFILES64\APWSH\apwsh.exe\" -service$GrantSuffix" start= auto DisplayName= "APWSH (Admin PowerShell) Service"'
     nsExec::Exec 'sc description APWSHService "APWSH Service: Zero-UAC Elevated PowerShell Terminal Provider"'
     nsExec::Exec 'sc failure APWSHService reset= 86400 actions= restart/5000/restart/5000/restart/5000'
     nsExec::Exec 'sc start APWSHService'
@@ -235,11 +276,13 @@ Section "Uninstall"
     ; 3. 从系统 PATH 中移除两个目录
     nsExec::Exec "powershell -NoProfile -Command \"$$p = [Environment]::GetEnvironmentVariable('Path', 'Machine'); $$n = (@($$p -split ';') | ForEach-Object { $$_.Trim().TrimEnd('\') } | Where-Object { $$_ -ne '$PROGRAMFILES64\ACMD' -and $$_ -ne '$PROGRAMFILES64\APWSH' -and $$_ -ne '' }) -join ';'; [Environment]::SetEnvironmentVariable('Path', $$n, 'Machine')\""
 
-    ; 4. 删除文件及目录
+    ; 4. 删除文件及目录(含 Grant 模式可能残留的状态文件)
     Delete "$PROGRAMFILES64\ACMD\acmd.exe"
+    Delete "$PROGRAMFILES64\ACMD\acmd.exe.grant.state"
     Delete "$PROGRAMFILES64\ACMD\uninstall.exe"
     RMDir "$PROGRAMFILES64\ACMD"
     Delete "$PROGRAMFILES64\APWSH\apwsh.exe"
+    Delete "$PROGRAMFILES64\APWSH\apwsh.exe.grant.state"
     RMDir "$PROGRAMFILES64\APWSH"
 
     ; 5. 删除注册表项
