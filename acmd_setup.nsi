@@ -20,7 +20,7 @@ SetCompressor /SOLID lzma
 ; ------------------------------------------------------------------------------
 !define PRODUCT_NAME "ACMD"
 !define PRODUCT_FULL_NAME "ACMD (Admit Command)"
-!define PRODUCT_VERSION "0.0.2.0"
+!define PRODUCT_VERSION "0.0.3.0"
 !define PRODUCT_PUBLISHER "ACMD Project"
 !define PRODUCT_WEB_SITE "https://github.com/heartacker/ACMD"
 !define PRODUCT_DIR_REGKEY "Software\ACMD"
