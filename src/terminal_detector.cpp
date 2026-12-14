@@ -4,6 +4,7 @@
 #include <shlwapi.h>
 
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "advapi32.lib")
 
 namespace ACMD {
 
@@ -95,6 +96,38 @@ bool TerminalDetector::ResolvePowerShellPath(std::wstring* outPath, bool* outIsC
 }
 
 bool TerminalDetector::ResolveBashPath(std::wstring* outPath) {
+    // 在给定 Git 安装根目录下找 bash.exe(bin 包装器优先,usr\bin 兜底)
+    auto tryGitRoot = [outPath](const std::wstring& root) -> bool {
+        if (root.empty()) {
+            return false;
+        }
+        for (PCWSTR sub : { L"\\bin\\bash.exe", L"\\usr\\bin\\bash.exe" }) {
+            std::wstring cand = root + sub;
+            if (PathFileExistsW(cand.c_str())) {
+                if (outPath) {
+                    *outPath = cand;
+                }
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // 0. 注册表:Git for Windows 安装器写入 InstallPath(HKLM/HKCU,自定义盘符也能命中)
+    for (HKEY hive : { HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER }) {
+        WCHAR regBuf[MAX_PATH] = {0};
+        DWORD cb = sizeof(regBuf) - sizeof(WCHAR);
+        if (RegGetValueW(hive, L"SOFTWARE\\GitForWindows", L"InstallPath", RRF_RT_REG_SZ, nullptr, regBuf, &cb) == ERROR_SUCCESS && regBuf[0]) {
+            std::wstring root = regBuf;
+            while (!root.empty() && (root.back() == L'\\' || root.back() == L' ')) {
+                root.pop_back();
+            }
+            if (tryGitRoot(root)) {
+                return true;
+            }
+        }
+    }
+
     // 1. PATH 中的 bash.exe(Git for Windows 通常已把 Git\bin 加入 PATH)
     WCHAR pathBuf[MAX_PATH] = {0};
     if (SearchPathW(nullptr, L"bash.exe", nullptr, MAX_PATH, pathBuf, nullptr) > 0) {
@@ -128,6 +161,26 @@ bool TerminalDetector::ResolveBashPath(std::wstring* outPath) {
         PathFileExistsW(gitBuf3)) {
         if (outPath) *outPath = gitBuf3;
         return true;
+    }
+
+    // 5. 全盘符扫描:Git 装在非 C 盘(如 D:\Program Files\Git)或根目录
+    WCHAR driveList[512] = {0};
+    if (GetLogicalDriveStringsW(511, driveList) > 0 && driveList[0]) {
+        for (WCHAR* p = driveList; *p; p += wcslen(p) + 1) {
+            if (GetDriveTypeW(p) != DRIVE_FIXED) {
+                continue;
+            }
+            std::wstring drive = p;
+            if (drive.size() < 2) {
+                continue;
+            }
+            std::wstring letter = drive.substr(0, 2); // "D:"
+            for (PCWSTR rel : { L"\\Program Files\\Git", L"\\Program Files (x86)\\Git", L"\\Git" }) {
+                if (tryGitRoot(letter + rel)) {
+                    return true;
+                }
+            }
+        }
     }
 
     return false;
@@ -184,7 +237,7 @@ static bool StartsWithSwitchToken(const std::wstring& s, const wchar_t* token) {
     return s.size() == len || iswspace(s[len]);
 }
 
-std::wstring TerminalDetector::BuildShellArgs(ShellKind shell, ExecMode execMode, const std::wstring& customCommand) {
+std::wstring TerminalDetector::BuildShellArgs(ShellKind shell, ExecMode execMode, const std::wstring& customCommand, bool wrapCmdCommand) {
     if (customCommand.empty()) {
         return L"";
     }
@@ -221,6 +274,21 @@ std::wstring TerminalDetector::BuildShellArgs(ShellKind shell, ExecMode execMode
 
     // cmd:/c 执行完退出,/k 保留窗口
     std::wstring cmdSwitch = (execMode == ExecMode::kCloseAfterRun) ? L"/c" : L"/k";
+    if (wrapCmdCommand) {
+        // 仅复合命令(引号数 > 2)需要外层保护:cmd /c 引号规则2会剥掉尾段自己的
+        // 首尾引号导致破碎,外层包一对后剥掉的只是保护层,原文原样执行(矩阵 H/I)。
+        // 引号数 <= 2 的原文(含重定向/管道)必须保持原样:规则2会正确剥离首尾引号,
+        // 而外层包裹反而会把重定向符一起包进"程序名"导致失效(远端实测案例)。
+        DWORD quoteCount = 0;
+        for (wchar_t ch : customCommand) {
+            if (ch == L'"') {
+                quoteCount++;
+            }
+        }
+        if (quoteCount > 2) {
+            return cmdSwitch + L" \"" + customCommand + L"\"";
+        }
+    }
     return cmdSwitch + L" " + customCommand;
 }
 
@@ -231,6 +299,7 @@ std::wstring TerminalDetector::BuildCommandLine(
     ExecMode execMode,
     const std::wstring& customCommand,
     const std::wstring& workingDirectory,
+    const std::wstring& terminalExePath,
     std::wstring* outTerminalName
 ) {
     bool useWT = false;
@@ -239,10 +308,13 @@ std::wstring TerminalDetector::BuildCommandLine(
     } else if (host == TerminalHost::kConsole) {
         useWT = false;
     } else {
-        useWT = IsWindowsTerminalAvailable();
+        // 服务端(SYSTEM 上下文)看不到用户级 wt 别名;客户端传入的完整路径优先
+        useWT = !terminalExePath.empty() || IsWindowsTerminalAvailable();
     }
 
-    std::wstring shellArgs = BuildShellArgs(shell, execMode, customCommand);
+    // WT 路径:原文交由 wt 的 argv 重组正确加引号;裸控制台路径:cmd /c 引号规则
+    // 会剥引号,需外层保护(见 BuildShellArgs 的 wrapCmdCommand 说明)
+    std::wstring shellArgs = BuildShellArgs(shell, execMode, customCommand, /*wrapCmdCommand=*/!useWT);
 
     std::wstring shellName;
     if (shell == ShellKind::kPowerShell) {
@@ -257,7 +329,7 @@ std::wstring TerminalDetector::BuildCommandLine(
 
     std::wstring cmdLine;
     if (useWT) {
-        cmdLine = L"\"wt.exe\"";
+        cmdLine = L"\"" + (terminalExePath.empty() ? std::wstring(L"wt.exe") : terminalExePath) + L"\"";
         if (!workingDirectory.empty()) {
             cmdLine += L" -d \"" + workingDirectory + L"\"";
         }

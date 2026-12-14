@@ -88,6 +88,7 @@ private:
         ExecMode execMode,
         const std::wstring& customCommand,
         const std::wstring& workingDirectory,
+        const std::wstring& terminalExePath,
         std::wstring* outLaunchedTerminal,
         DWORD* outErrorCode,
         bool useServiceToken = false);

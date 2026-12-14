@@ -4,15 +4,17 @@
 namespace ACMD {
 
 // ---------------------------------------------------------------------------
-// 命名管道协议(v4)
+// 命名管道协议(v5)
 // 客户端与服务端同二进制发布;请求与响应均携带 structSize + protocolVersion,
 // 服务端强校验,不匹配一律拒绝执行(客户端随后降级走 runas 回退)。
 //
 // 版本兼容矩阵:
-//   v2 —— 终端启动子集(Client::LaunchViaPipe 使用):v2 / v3 / v4 服务端均接受
-//   v3 —— 自我提权通道(ExecMode::kSelfElevate):v3 / v4 服务端接受
-//   v4 —— Grant 回执(ExecMode::kGrantDone):仅 v4 服务端接受
-// 请求结构体尺寸自 v2 起保持不变,新旧版本可安全互相拒绝而非错读。
+//   v5 —— 终端启动子集(Client::LaunchViaPipe 使用):新增 terminalExePath
+//        (客户端在用户会话解析的 Windows Terminal 完整路径;服务端在 SYSTEM
+//        上下文无法解析用户级 MSIX 别名,必须由客户端下发)。v5 与旧版请求
+//        结构体尺寸不同,新旧版本依 structSize 强校验互相拒绝而非错读。
+//   v3 —— 自我提权通道(ExecMode::kSelfElevate):结构体随 v5,版本号仍为 3
+//   v4 —— Grant 回执(ExecMode::kGrantDone):结构体随 v5,版本号仍为 4
 //
 // Grant 模式(kUac)信号约定:服务端瞬时加组后以 success=FALSE +
 // errorCode=ERROR_ELEVATION_REQUIRED(740) 回应,客户端转走 runas 兜底
@@ -20,7 +22,7 @@ namespace ACMD {
 // ---------------------------------------------------------------------------
 
 static inline constexpr DWORD kProtocolVersion = 4;              // 当前协议版本(v4)
-static inline constexpr DWORD kTerminalProtocolVersion = 2;      // 终端启动子集(向后兼容 v2 服务端)
+static inline constexpr DWORD kTerminalProtocolVersion = 5;      // 终端启动子集(v5:含 terminalExePath)
 static inline constexpr DWORD kSelfElevateProtocolVersion = 3;   // 自我提权子集(向后兼容 v3 服务端)
 
 // customCommand 缓冲区容量(含结尾 NUL 的数组长度)
@@ -59,6 +61,7 @@ struct LaunchRequest {
     WCHAR shellPath[MAX_PATH];        // 客户端在用户会话解析的 shell 完整路径(空 = 服务端自行解析)
     WCHAR workingDirectory[MAX_PATH]; // 调用方当前工作目录
     WCHAR customCommand[kMaxCustomCommand]; // 原样透传给 shell 的命令(必须以 NUL 结尾且不超长)
+    WCHAR terminalExePath[MAX_PATH];  // 客户端在用户会话解析的 Windows Terminal 完整路径(空 = 服务端自行解析)
 };
 
 struct LaunchResponse {

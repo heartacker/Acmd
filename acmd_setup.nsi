@@ -35,10 +35,36 @@ Var GrantUac
 Var GrantSys
 Var GrantSel
 Var GrantSuffix
+Var StopWait
 
 Name "${PRODUCT_FULL_NAME}"
 OutFile "acmd_setup.exe"
 RequestExecutionLevel admin
+
+; ------------------------------------------------------------------------------
+; 等待服务真正进入 STOPPED(升级覆盖的竞态防护):
+; sc stop 是异步的;服务又注册了失败自动重启,taskkill 后 5 秒内 SCM 会把进程
+; 拉回来 —— 不等待就直接 File 覆盖,会撞文件锁导致二进制没换掉(实测踩坑)。
+; ------------------------------------------------------------------------------
+!macro WaitServiceStopped SVC
+    StrCpy $StopWait 0
+    ${Do}
+        nsExec::ExecToStack 'sc query ${SVC} | "$SYSDIR\find.exe" /C "STATE"'
+        Pop $0
+        Pop $1
+        ${If} $0 != 0
+            ${ExitDo} ; 服务不存在(全新安装)
+        ${EndIf}
+        nsExec::ExecToStack 'sc query ${SVC} | "$SYSDIR\find.exe" /C "STOPPED"'
+        Pop $0
+        Pop $1
+        ${If} $0 == 0
+            ${ExitDo} ; 已停止
+        ${EndIf}
+        Sleep 500
+        IntOp $StopWait $StopWait + 1
+    ${LoopUntil} $StopWait > 24
+!macroend
 
 ; ------------------------------------------------------------------------------
 ; UI / Icons
@@ -215,9 +241,11 @@ SectionEnd
 Function InstallAcmdFlavor
     DetailPrint "正在安装 acmd (管理员 CMD 启动器)..."
     nsExec::Exec 'taskkill /F /IM acmd.exe'
+    ; 先摘掉失败自动重启(taskkill 后 5 秒内 SCM 会拉回,锁死二进制),再停止并轮询等待
+    nsExec::Exec 'sc failure ACMDService reset= 0 actions= '
     nsExec::Exec 'sc stop ACMDService'
     nsExec::Exec 'sc delete ACMDService'
-    Sleep 1000
+    !insertmacro WaitServiceStopped ACMDService
 
     SetOutPath "$PROGRAMFILES64\ACMD"
     File "bin\x64\Release\acmd.exe"
@@ -248,9 +276,10 @@ FunctionEnd
 Function InstallApwshFlavor
     DetailPrint "正在安装 apwsh (管理员 PowerShell 启动器)..."
     nsExec::Exec 'taskkill /F /IM apwsh.exe'
+    nsExec::Exec 'sc failure APWSHService reset= 0 actions= '
     nsExec::Exec 'sc stop APWSHService'
     nsExec::Exec 'sc delete APWSHService'
-    Sleep 1000
+    !insertmacro WaitServiceStopped APWSHService
 
     SetOutPath "$PROGRAMFILES64\APWSH"
     File /oname=apwsh.exe "bin\x64\Release\acmd.exe"
@@ -276,9 +305,10 @@ FunctionEnd
 Function InstallAbashFlavor
     DetailPrint "正在安装 abash (管理员 Git Bash 启动器)..."
     nsExec::Exec 'taskkill /F /IM abash.exe'
+    nsExec::Exec 'sc failure ABASHService reset= 0 actions= '
     nsExec::Exec 'sc stop ABASHService'
     nsExec::Exec 'sc delete ABASHService'
-    Sleep 1000
+    !insertmacro WaitServiceStopped ABASHService
 
     SetOutPath "$PROGRAMFILES64\ABASH"
     File /oname=abash.exe "bin\x64\Release\acmd.exe"

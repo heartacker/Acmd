@@ -30,7 +30,8 @@ if %errorlevel% neq 0 (
 
 copy /y "%~dp0bin\x64\Release\acmd.exe" "%~dp0acmd.exe" >nul
 copy /y "%~dp0bin\x64\Release\acmd.exe" "%~dp0apwsh.exe" >nul
-echo [SUCCESS] Build completed successfully: %~dp0acmd.exe + %~dp0apwsh.exe
+copy /y "%~dp0bin\x64\Release\acmd.exe" "%~dp0abash.exe" >nul
+echo [SUCCESS] Build completed successfully: %~dp0acmd.exe + %~dp0apwsh.exe + %~dp0abash.exe
 echo.
 
 REM Auto-detect NSIS (makensis.exe) for packaging

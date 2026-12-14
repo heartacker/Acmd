@@ -82,6 +82,15 @@ bool Client::LaunchViaPipe(
     ShellTarget shell = TerminalDetector::ResolveShell(fl.defaultShell);
     wcsncpy_s(req.shellPath, shell.path.c_str(), _TRUNCATE);
 
+    // Windows Terminal 完整路径同样在用户会话解析:服务端(SYSTEM)看不到
+    // 用户级 MSIX 别名,自行解析必然失败并降级为裸控制台窗口
+    if (req.terminalHost != TerminalHost::kConsole) {
+        std::wstring wtPath;
+        if (TerminalDetector::IsWindowsTerminalAvailable(&wtPath)) {
+            wcsncpy_s(req.terminalExePath, wtPath.c_str(), _TRUNCATE);
+        }
+    }
+
     // 获取当前工作目录(如果调用者未显式传递)
     std::wstring effectiveWorkDir = workingDirectory;
     if (effectiveWorkDir.empty()) {
@@ -131,7 +140,6 @@ bool Client::LaunchFallback(
 ) {
     // 按形态解析 shell(含 pwsh → powershell → cmd 回退链),参数按实际生效种类构建
     ShellTarget shell = TerminalDetector::ResolveShell(GetFlavorInfo(flavor).defaultShell);
-    std::wstring shellArgs = TerminalDetector::BuildShellArgs(shell.kind, execMode, customCommand);
 
     std::wstring effectiveWorkDir = workingDirectory;
     if (effectiveWorkDir.empty()) {
@@ -142,6 +150,8 @@ bool Client::LaunchFallback(
 
     bool useWT = (terminalHost == TerminalHost::kWT) ||
                  (terminalHost == TerminalHost::kAuto && TerminalDetector::IsWindowsTerminalAvailable());
+    // 与服务端同规则:WT 路径原文(交由 wt 重组引号),裸控制台路径外层保护
+    std::wstring shellArgs = TerminalDetector::BuildShellArgs(shell.kind, execMode, customCommand, /*wrapCmdCommand=*/!useWT);
 
     HINSTANCE hInst = nullptr;
 

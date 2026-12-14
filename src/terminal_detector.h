@@ -37,7 +37,10 @@ public:
 
     // 构建 shell 参数段(cmd 的 /c /k;pwsh 的 -Command / -NoExit),不含宿主与路径。
     // pwsh 原文若已以 -Command / -File 开头则原样透传,避免重复拼接。
-    static std::wstring BuildShellArgs(ShellKind shell, ExecMode execMode, const std::wstring& customCommand);
+    // wrapCmdCommand:cmd 形态给整段命令外层再包一对引号(供无 WT 的裸控制台路径:
+    // cmd /c 引号规则2剥掉保护层后原文执行;WT 路径必须传 false——wt 会对命令行
+    // 做 argv 解析并重组引号,双层引号会被拆坏,原文交由 wt 重 quoted 才正确)。
+    static std::wstring BuildShellArgs(ShellKind shell, ExecMode execMode, const std::wstring& customCommand, bool wrapCmdCommand = false);
 
     // 构建最终完整命令行(含宿主选择:wt.exe 或直接 shell)
     static std::wstring BuildCommandLine(
@@ -47,6 +50,7 @@ public:
         ExecMode execMode,
         const std::wstring& customCommand,
         const std::wstring& workingDirectory,
+        const std::wstring& terminalExePath,
         std::wstring* outTerminalName
     );
 };

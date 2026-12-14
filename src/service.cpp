@@ -25,6 +25,52 @@
 namespace ACMD {
 
 // ---------------------------------------------------------------------------
+// 服务日志(远端部署定位用):追加写 %ProgramData%\ACMD\service.log,
+// 超 1MB 自动重建。仅记录请求生命周期与关键错误码,便于无调试器的机器排查。
+// ---------------------------------------------------------------------------
+static void SvcLog(const std::wstring& line) {
+    static SRWLOCK logLock = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&logLock);
+    do {
+        WCHAR commonData[MAX_PATH] = {0};
+        if (!SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, SHGFP_TYPE_CURRENT, commonData))) {
+            break;
+        }
+        std::wstring dir = std::wstring(commonData) + L"\\ACMD";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        std::wstring logPath = dir + L"\\service.log";
+        HANDLE hProbe = CreateFileW(logPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hProbe != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER sz = {0};
+            GetFileSizeEx(hProbe, &sz);
+            CloseHandle(hProbe);
+            if (sz.QuadPart > 1024 * 1024) {
+                DeleteFileW(logPath.c_str());
+            }
+        }
+        HANDLE h = CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            break;
+        }
+        SYSTEMTIME st = {0};
+        GetLocalTime(&st);
+        WCHAR ts[48] = {0};
+        swprintf_s(ts, L"[%04u-%02u-%02u %02u:%02u:%02u.%03u] ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+        std::wstring out = std::wstring(ts) + line + L"\r\n";
+        DWORD written = 0;
+        WriteFile(h, out.c_str(), (DWORD)(out.size() * sizeof(WCHAR)), &written, nullptr);
+        CloseHandle(h);
+    } while (false);
+    ReleaseSRWLockExclusive(&logLock);
+}
+
+static std::wstring Hex32(DWORD v) {
+    wchar_t buf[16] = {0};
+    swprintf_s(buf, L"0x%08X", v);
+    return buf;
+}
+
+// ---------------------------------------------------------------------------
 // 安装目录与快捷方式
 // ---------------------------------------------------------------------------
 
@@ -670,7 +716,7 @@ VOID WINAPI Service::SvcCtrlHandler(DWORD dwCtrl) {
                     LaunchElevatedWithToken(
                         hUserToken, sessionId, L"",
                         TerminalHost::kAuto, ExecMode::kInteractive,
-                        L"", L"", &terminalName, nullptr);
+                        L"", L"", std::wstring(), &terminalName, nullptr);
                     CloseHandle(hUserToken);
                 }
             }).detach();
@@ -954,6 +1000,7 @@ static bool S4ULogonUser(const std::wstring& userName, const std::wstring& domai
     procName.MaximumLength = procName.Length + 1;
     ULONG lsaMode = 0;
     if (LsaRegisterLogonProcess(&procName, &hLsa, reinterpret_cast<PLSA_OPERATIONAL_MODE>(&lsaMode)) != STATUS_SUCCESS) {
+        SvcLog(L"S4U: LsaRegisterLogonProcess failed");
         return false;
     }
 
@@ -969,14 +1016,24 @@ static bool S4ULogonUser(const std::wstring& userName, const std::wstring& domai
         std::wstring upn = userName;
         std::wstring realm = domainName;
 
-        KERB_S4U_LOGON s4u = {0};
-        s4u.MessageType = KerbS4ULogon;
-        s4u.ClientUpn.Buffer = (PWSTR)upn.c_str();
-        s4u.ClientUpn.Length = (USHORT)(upn.size() * sizeof(WCHAR));
-        s4u.ClientUpn.MaximumLength = s4u.ClientUpn.Length + sizeof(WCHAR);
-        s4u.ClientRealm.Buffer = (PWSTR)realm.c_str();
-        s4u.ClientRealm.Length = (USHORT)(realm.size() * sizeof(WCHAR));
-        s4u.ClientRealm.MaximumLength = s4u.ClientRealm.Length + sizeof(WCHAR);
+        // 协议硬性要求:UNICODE_STRING 指向的字符串必须与 KERB_S4U_LOGON 结构体
+        // 位于同一块认证缓冲区内(LSA 整体捕获并重定位)。分置的 c_str() 指针在
+        // LSA 进程上下文无效,LsaLogonUser 必报 STATUS_INVALID_PARAMETER(0xC000000D)。
+        const size_t upnBytes = upn.size() * sizeof(WCHAR);
+        const size_t realmBytes = realm.size() * sizeof(WCHAR);
+        std::vector<BYTE> authBuf(sizeof(KERB_S4U_LOGON) + upnBytes + sizeof(WCHAR) + realmBytes + sizeof(WCHAR));
+        auto* s4u = reinterpret_cast<KERB_S4U_LOGON*>(authBuf.data());
+        s4u->MessageType = KerbS4ULogon;
+        PWSTR upnDst = reinterpret_cast<PWSTR>(authBuf.data() + sizeof(KERB_S4U_LOGON));
+        memcpy(upnDst, upn.c_str(), upnBytes + sizeof(WCHAR));
+        s4u->ClientUpn.Buffer = upnDst;
+        s4u->ClientUpn.Length = (USHORT)upnBytes;
+        s4u->ClientUpn.MaximumLength = (USHORT)(upnBytes + sizeof(WCHAR));
+        PWSTR realmDst = reinterpret_cast<PWSTR>(authBuf.data() + sizeof(KERB_S4U_LOGON) + upnBytes + sizeof(WCHAR));
+        memcpy(realmDst, realm.c_str(), realmBytes + sizeof(WCHAR));
+        s4u->ClientRealm.Buffer = realmDst;
+        s4u->ClientRealm.Length = (USHORT)realmBytes;
+        s4u->ClientRealm.MaximumLength = (USHORT)(realmBytes + sizeof(WCHAR));
 
         LSA_STRING origin = {0};
         origin.Buffer = const_cast<PCHAR>("ACMD Grant");
@@ -995,7 +1052,7 @@ static bool S4ULogonUser(const std::wstring& userName, const std::wstring& domai
 
         NTSTATUS st = LsaLogonUser(
             hLsa, &origin, Network, kerbPackage,
-            &s4u, sizeof(s4u),
+            s4u, (ULONG)authBuf.size(),
             nullptr, &src,
             &profile, &profileLen, &logonId, &hToken, &quotas, &subStatus
         );
@@ -1003,10 +1060,14 @@ static bool S4ULogonUser(const std::wstring& userName, const std::wstring& domai
             LsaFreeReturnBuffer(profile);
         }
         ok = (st == STATUS_SUCCESS && hToken != nullptr);
+        if (!ok) {
+            SvcLog(L"S4U: LsaLogonUser failed st=" + Hex32((DWORD)st) + L" sub=" + Hex32((DWORD)subStatus));
+        }
     }
 
     LsaDeregisterLogonProcess(hLsa);
     if (!ok) {
+        SvcLog(L"S4U: logon failed");
         if (hToken) {
             CloseHandle(hToken);
         }
@@ -1016,6 +1077,7 @@ static bool S4ULogonUser(const std::wstring& userName, const std::wstring& domai
     // LsaLogonUser 返回的令牌统一复制为主令牌供 CreateProcessAsUserW 使用
     HANDLE hPrimary = nullptr;
     if (!DuplicateTokenEx(hToken, TOKEN_ALL_ACCESS, nullptr, SecurityImpersonation, TokenPrimary, &hPrimary)) {
+        SvcLog(L"S4U: DuplicateTokenEx failed err=" + Hex32(GetLastError()));
         CloseHandle(hToken);
         return false;
     }
@@ -1031,6 +1093,7 @@ static bool S4ULogonForToken(HANDLE hUserToken, HANDLE* outPrimaryToken) {
     BYTE sidBuf[SECURITY_MAX_SID_SIZE] = {0};
     DWORD need = 0;
     if (!GetTokenInformation(hUserToken, TokenUser, sidBuf, sizeof(sidBuf), &need)) {
+        SvcLog(L"S4U: TokenUser query failed err=" + Hex32(GetLastError()));
         return false;
     }
     auto* tu = reinterpret_cast<TOKEN_USER*>(sidBuf);
@@ -1040,6 +1103,7 @@ static bool S4ULogonForToken(HANDLE hUserToken, HANDLE* outPrimaryToken) {
     DWORD nameLen = 256, domainLen = 256;
     SID_NAME_USE use;
     if (!LookupAccountSidW(nullptr, tu->User.Sid, name, &nameLen, domain, &domainLen, &use)) {
+        SvcLog(L"S4U: LookupAccountSid failed err=" + Hex32(GetLastError()));
         return false;
     }
     return S4ULogonUser(name, domain, outPrimaryToken);
@@ -1088,6 +1152,7 @@ static bool ArmGrant(HANDLE hUserToken) {
 
     std::wstring groupName;
     if (!GetAdministratorsGroupName(&groupName)) {
+        SvcLog(L"Grant: GetAdministratorsGroupName failed");
         LocalFree(sid);
         return false;
     }
@@ -1096,6 +1161,7 @@ static bool ArmGrant(HANDLE hUserToken) {
     member.lgrmi0_sid = sid;
     NET_API_STATUS st = NetLocalGroupAddMembers(nullptr, (LPWSTR)groupName.c_str(), 0, (LPBYTE)&member, 1);
     if (st != NERR_Success && st != ERROR_MEMBER_IN_ALIAS) {
+        SvcLog(L"Grant: NetLocalGroupAddMembers failed st=" + Hex32((DWORD)st));
         LocalFree(sid);
         return false;
     }
@@ -1204,6 +1270,7 @@ static bool CreateProcessInSession(
         CloseHandle(pi.hThread);
         if (outErrorCode) *outErrorCode = ERROR_SUCCESS;
     }
+    SvcLog(L"spawn: created=" + std::wstring(created ? L"1" : L"0") + L" err=" + Hex32(outErrorCode ? *outErrorCode : 0) + L" cmd=" + cmdLine.substr(0, 180));
 
     if (pEnv) {
         DestroyEnvironmentBlock(pEnv);
@@ -1259,6 +1326,7 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
     DWORD bytesRead = 0;
     if (!PipeSyncTransfer(hPipe, true, &req, sizeof(req), 10000, &bytesRead) || bytesRead != sizeof(req)) {
         // 尺寸不符(旧版客户端或恶意探测):直接断开,不回应
+        SvcLog(L"pipe: request read failed or bad size bytes=" + Hex32(bytesRead));
         DisconnectNamedPipe(hPipe);
         return;
     }
@@ -1270,6 +1338,7 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
     HANDLE hUserToken = nullptr;
     DWORD resolveError = 0;
     if (!ResolveActiveSessionUserToken(&sessionId, &hUserToken, &resolveError, clientPid)) {
+        SvcLog(L"pipe: resolve session failed err=" + Hex32(resolveError) + L" pid=" + Hex32(clientPid));
         WriteErrorResponse(hPipe, resolveError ? resolveError : ERROR_NO_TOKEN);
         return;
     }
@@ -1278,10 +1347,12 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
     //    这是防止任意低权限进程借服务提权的核心防线。
     //    未通过校验的调用者只做尽力回应后立即断开(不等待其读取,防阻塞)。
     if (!VerifyPipeClientIdentity(hPipe, hUserToken)) {
+        SvcLog(L"pipe: identity check failed pid=" + Hex32(clientPid));
         CloseHandle(hUserToken);
         WriteErrorResponse(hPipe, ERROR_ACCESS_DENIED);
         return;
     }
+    SvcLog(L"pipe: req ver=" + Hex32(req.protocolVersion) + L" exec=" + Hex32((DWORD)req.execMode) + L" host=" + Hex32((DWORD)req.terminalHost) + L" session=" + Hex32(sessionId) + L" grant=" + Hex32((DWORD)g_grantMode));
 
     LaunchResponse resp = {0};
     resp.structSize = sizeof(resp);
@@ -1295,6 +1366,7 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
     bool modeVersionOk = (!selfElevate || reqVer >= kSelfElevateProtocolVersion) &&
                          (!grantDone || reqVer >= kProtocolVersion);
     if (req.structSize != sizeof(LaunchRequest) || !versionOk || !modeVersionOk) {
+        SvcLog(L"pipe: protocol reject size=" + Hex32(req.structSize) + L" want=" + Hex32((DWORD)sizeof(LaunchRequest)) + L" ver=" + Hex32(reqVer));
         resp.success = FALSE;
         resp.errorCode = ERROR_INVALID_PARAMETER;
     } else if (selfElevate) {
@@ -1331,6 +1403,7 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
             bool armed = ArmGrant(hUserToken);
             bool s4uOk = armed && S4ULogonForToken(hUserToken, &hS4u);
             RevokeGrant(true); // 令牌已捕获组成员(或加组失败),立即撤组兜底
+            SvcLog(L"grant: armed=" + std::wstring(armed ? L"1" : L"0") + L" s4uOk=" + std::wstring(s4uOk ? L"1" : L"0"));
             if (s4uOk) {
                 resp.success = LaunchElevatedWithToken(
                     hS4u,
@@ -1340,6 +1413,7 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
                     req.execMode,
                     customCmd,
                     workDir,
+                    std::wstring(req.terminalExePath),
                     &launchedTerm,
                     &errCode,
                     false
@@ -1359,6 +1433,7 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
                     req.execMode,
                     customCmd,
                     workDir,
+                    std::wstring(req.terminalExePath),
                     &launchedTerm,
                     &errCode,
                     true
@@ -1381,6 +1456,7 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
                 req.execMode,
                 customCmd,
                 workDir,
+                std::wstring(req.terminalExePath),
                 &launchedTerm,
                 &errCode,
                 grantSystem
@@ -1389,6 +1465,7 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
             wcsncpy_s(resp.launchedTerminal, launchedTerm.c_str(), _TRUNCATE);
         }
     }
+    SvcLog(L"pipe: resp success=" + Hex32(resp.success) + L" err=" + Hex32(resp.errorCode) + L" term=" + std::wstring(resp.launchedTerminal));
 
     CloseHandle(hUserToken);
 
@@ -1584,6 +1661,7 @@ bool Service::LaunchElevatedWithToken(
     ExecMode execMode,
     const std::wstring& customCommand,
     const std::wstring& workingDirectory,
+    const std::wstring& terminalExePath,
     std::wstring* outLaunchedTerminal,
     DWORD* outErrorCode,
     bool useServiceToken
@@ -1598,6 +1676,19 @@ bool Service::LaunchElevatedWithToken(
     // 实际生效的 shell 种类按最终路径推断:PowerShell 家族全部缺失而回退 cmd.exe 时,
     // 参数与提示名必须同步切换为 cmd 语义(/c /k 而不是 -Command/-NoExit)
     ShellKind shell = TerminalDetector::ShellKindFromPath(shellPath);
+    // 服务令牌路径(Grant kSystem/SYSTEM 回退):MSIX 别名(商店版 pwsh)无法以
+    // SYSTEM spawn(实测 0x780),替换为系统自带 Windows PowerShell(参数语义一致)
+    if (useServiceToken && shellPath.find(L"\\WindowsApps\\") != std::wstring::npos) {
+        WCHAR sysDir[MAX_PATH] = {0};
+        if (GetSystemDirectoryW(sysDir, MAX_PATH)) {
+            std::wstring ps51 = std::wstring(sysDir) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
+            if (PathFileExistsW(ps51.c_str())) {
+                SvcLog(L"launch: service-token path, WindowsApps alias -> powershell.exe");
+                shellPath = ps51;
+                shell = ShellKind::kPowerShell;
+            }
+        }
+    }
 
     // 命令行构建(桌面/Token 机制统一由 CreateProcessInSession 处理)
 
@@ -1609,6 +1700,7 @@ bool Service::LaunchElevatedWithToken(
         execMode,
         customCommand,
         workingDirectory,
+        terminalExePath,
         &terminalName
     );
 

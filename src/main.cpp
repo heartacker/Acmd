@@ -323,12 +323,8 @@ static std::wstring ExtractCustomCommand(
         customCommand = L"-File " + customCommand;
     }
 
-    // 外层成对双引号脱去一层,让 shell 自然处理
-    if (customCommand.length() >= 2 && customCommand.front() == L'"' && customCommand.back() == L'"') {
-        if (customCommand.find(L'"', 1) == customCommand.length() - 1) {
-            customCommand = customCommand.substr(1, customCommand.length() - 2);
-        }
-    }
+    // 原样透传,不脱任何引号:带空格路径与内层引号由各 shell 分支自行包裹
+    // (cmd 分支外层包一对引号交给 cmd /c 引号规则,见 terminal_detector.cpp)
 
     return customCommand;
 }
