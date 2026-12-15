@@ -1650,6 +1650,64 @@ bool Service::VerifyPipeClientIdentity(HANDLE hPipe, HANDLE hSessionUserToken) {
 }
 
 // ---------------------------------------------------------------------------
+// MSIX 别名(AppExecLink 重解析点)→ 真实包内 exe 路径
+// ---------------------------------------------------------------------------
+// WindowsApps 下的 wt.exe/pwsh.exe 等别名不是普通文件,而是 AppExecLink
+// 重解析点,数据内嵌本机本版本的真实 exe 完整路径(商店更新时由 AppX 部署
+// 服务自动改写)。某些重启后别名激活链失效:启动器进程创建成功(created=1)
+// 但真实进程不出现,窗口静默丢失。直接按解析出的真实路径拉起,绕过打包应用
+// 激活层;解析失败一律回退原别名路径,行为与旧版完全一致。
+#ifndef IO_REPARSE_TAG_APPEXECLINK
+#define IO_REPARSE_TAG_APPEXECLINK (0x8000001BL)
+#endif
+static bool ResolveAppExecLinkPath(const std::wstring& aliasPath, std::wstring* outRealPath) {
+    HANDLE h = CreateFileW(
+        aliasPath.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    std::vector<BYTE> buf(16 * 1024, 0);
+    DWORD bytes = 0;
+    BOOL ok = DeviceIoControl(
+        h, FSCTL_GET_REPARSE_POINT, nullptr, 0, buf.data(), (DWORD)buf.size(), &bytes, nullptr);
+    CloseHandle(h);
+    if (!ok || bytes < 8) {
+        return false;
+    }
+    ULONG tag = 0;
+    memcpy(&tag, buf.data(), sizeof(tag));
+    if (tag != IO_REPARSE_TAG_APPEXECLINK) {
+        return false;
+    }
+    // 载荷:[4字节版本] + 若干以 \0 结尾的宽字符串(包族 / 入口点 AUMID /
+    // 真实exe路径 / 应用类型)。自校验:取形如 "X:\..." 且以 .exe 结尾的字段,
+    // 不依赖字段顺序,跨格式修订稳健。
+    const wchar_t* p = reinterpret_cast<const wchar_t*>(buf.data() + 8);
+    const wchar_t* end = reinterpret_cast<const wchar_t*>(buf.data() + bytes);
+    while (p < end) {
+        size_t len = wcsnlen(p, (size_t)(end - p));
+        if (p + len >= end) {
+            break;
+        }
+        std::wstring field(p, len);
+        p += len + 1;
+        if (field.size() > 3 && field.size() <= 1024 &&
+            field[1] == L':' && field[2] == L'\\' &&
+            _wcsnicmp(field.c_str() + field.size() - 4, L".exe", 4) == 0) {
+            if (PathFileExistsW(field.c_str())) {
+                if (outRealPath) {
+                    *outRealPath = field;
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
 // 核心提权拉起
 // ---------------------------------------------------------------------------
 
@@ -1693,6 +1751,23 @@ bool Service::LaunchElevatedWithToken(
     // 命令行构建(桌面/Token 机制统一由 CreateProcessInSession 处理)
 
     std::wstring terminalName;
+    // 终端与 shell 路径先尝试别名解析(见 ResolveAppExecLinkPath 注释)
+    std::wstring termExe = terminalExePath;
+    {
+        std::wstring resolved;
+        if (!termExe.empty() && ResolveAppExecLinkPath(termExe, &resolved)) {
+            SvcLog((L"launch: terminal alias -> " + resolved).c_str());
+            termExe = resolved;
+        }
+    }
+    {
+        std::wstring resolved;
+        if (ResolveAppExecLinkPath(shellPath, &resolved)) {
+            SvcLog((L"launch: shell alias -> " + resolved).c_str());
+            shellPath = resolved;
+            shell = TerminalDetector::ShellKindFromPath(shellPath);
+        }
+    }
     std::wstring cmdLine = TerminalDetector::BuildCommandLine(
         shellPath,
         shell,
@@ -1700,7 +1775,7 @@ bool Service::LaunchElevatedWithToken(
         execMode,
         customCommand,
         workingDirectory,
-        terminalExePath,
+        termExe,
         &terminalName
     );
 
