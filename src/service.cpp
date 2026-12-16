@@ -1599,7 +1599,26 @@ bool Service::LaunchElevatedWithToken(
     // 参数与提示名必须同步切换为 cmd 语义(/c /k 而不是 -Command/-NoExit)
     ShellKind shell = TerminalDetector::ShellKindFromPath(shellPath);
 
-    // 命令行构建(桌面/Token 机制统一由 CreateProcessInSession 处理)
+    // 命令行构建(桌面/Token 机制统一由 CreateProcessInSession 处理)。
+    // wt.exe 全路径解析:SYSTEM 服务的 PATH/%LOCALAPPDATA% 看不到每用户
+    // Store 别名,先用目标用户资料目录补探测,失败再走服务端常规探测;
+    // 仍拿不到则 kWT/kAuto 降级普通控制台,不再硬编码 "wt.exe"。
+
+    std::wstring wtExe;
+    {
+        wchar_t profileDir[MAX_PATH] = {0};
+        DWORD profLen = MAX_PATH;
+        if (GetUserProfileDirectoryW(hUserToken, profileDir, &profLen)) {
+            std::wstring userAlias =
+                std::wstring(profileDir) + L"\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe";
+            if (PathFileExistsW(userAlias.c_str())) {
+                wtExe = userAlias;
+            }
+        }
+        if (wtExe.empty()) {
+            TerminalDetector::IsWindowsTerminalAvailable(&wtExe);
+        }
+    }
 
     std::wstring terminalName;
     std::wstring cmdLine = TerminalDetector::BuildCommandLine(
@@ -1609,7 +1628,8 @@ bool Service::LaunchElevatedWithToken(
         execMode,
         customCommand,
         workingDirectory,
-        &terminalName
+        &terminalName,
+        wtExe
     );
 
     if (outLaunchedTerminal) {

@@ -231,15 +231,17 @@ std::wstring TerminalDetector::BuildCommandLine(
     ExecMode execMode,
     const std::wstring& customCommand,
     const std::wstring& workingDirectory,
-    std::wstring* outTerminalName
+    std::wstring* outTerminalName,
+    const std::wstring& wtExecutable
 ) {
     bool useWT = false;
-    if (host == TerminalHost::kWT) {
-        useWT = true;
-    } else if (host == TerminalHost::kConsole) {
+    if (host == TerminalHost::kConsole) {
         useWT = false;
     } else {
-        useWT = IsWindowsTerminalAvailable();
+        // kWT 强制与 kAuto 均以调用方解析出的 wt 全路径为准;拿不到时降级
+        // 普通控制台(SYSTEM 服务环境解析不到每用户别名,硬编码 "wt.exe"
+        // 会让 CreateProcessAsUserW 直接 ERROR_FILE_NOT_FOUND)。
+        useWT = !wtExecutable.empty();
     }
 
     std::wstring shellArgs = BuildShellArgs(shell, execMode, customCommand);
@@ -257,7 +259,7 @@ std::wstring TerminalDetector::BuildCommandLine(
 
     std::wstring cmdLine;
     if (useWT) {
-        cmdLine = L"\"wt.exe\"";
+        cmdLine = L"\"" + wtExecutable + L"\"";
         if (!workingDirectory.empty()) {
             cmdLine += L" -d \"" + workingDirectory + L"\"";
         }

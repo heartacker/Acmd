@@ -40,6 +40,10 @@ public:
     static std::wstring BuildShellArgs(ShellKind shell, ExecMode execMode, const std::wstring& customCommand);
 
     // 构建最终完整命令行(含宿主选择:wt.exe 或直接 shell)
+    // wtExecutable:调用方解析好的 wt.exe 全路径。SYSTEM 服务的 PATH 与
+    // %LOCALAPPDATA% 看不到每用户 Store 别名,须由调用方用目标用户令牌补解析;
+    // 拿不到时 kWT/kAuto 一律降级普通控制台,而非硬编码 "wt.exe" 撞
+    // ERROR_FILE_NOT_FOUND。
     static std::wstring BuildCommandLine(
         const std::wstring& shellPath,
         ShellKind shell,
@@ -47,7 +51,8 @@ public:
         ExecMode execMode,
         const std::wstring& customCommand,
         const std::wstring& workingDirectory,
-        std::wstring* outTerminalName
+        std::wstring* outTerminalName,
+        const std::wstring& wtExecutable = L""
     );
 };
 
