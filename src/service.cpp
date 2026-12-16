@@ -14,6 +14,12 @@
 #include <thread>
 #include <vector>
 #include <filesystem>
+#include <mutex>
+#include <algorithm>
+#ifndef SECURITY_WIN32
+#define SECURITY_WIN32
+#endif
+#include <security.h>   // GetUserNameExW / NameUserPrincipal(S4U UPN 解析;内含 sspi/secext)
 
 #pragma comment(lib, "wtsapi32.lib")
 #pragma comment(lib, "userenv.lib")
@@ -54,8 +60,9 @@ static void SvcLog(const std::wstring& line) {
         }
         SYSTEMTIME st = {0};
         GetLocalTime(&st);
-        WCHAR ts[48] = {0};
-        swprintf_s(ts, L"[%04u-%02u-%02u %02u:%02u:%02u.%03u] ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+        // pid 入行:三形态服务共用一个日志文件,靠它区分写入者
+        WCHAR ts[64] = {0};
+        swprintf_s(ts, L"[%04u-%02u-%02u %02u:%02u:%02u.%03u pid=%lu] ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, GetCurrentProcessId());
         std::wstring out = std::wstring(ts) + line + L"\r\n";
         DWORD written = 0;
         WriteFile(h, out.c_str(), (DWORD)(out.size() * sizeof(WCHAR)), &written, nullptr);
@@ -981,6 +988,9 @@ static void RevokeGrant(bool removeMembership) {
 
 // ---------------------------------------------------------------------------
 // S4U 登录(Grant kUac 的令牌来源)
+// 诊断日志说明:Grant/S4U 链路全程留痕(实现见文件头部的 SvcLog,三形态共用,
+// 带 pid 区分写入者,超 1MB 轮转)。
+
 // 背景:UAC 的管理员判定基于用户登录时的令牌快照,登录后再加组对 UAC 无效
 // (runas 仍会要管理员密码)。因此 kUac 不再走"客户端 runas 领牌",改为:
 // 服务端瞬时加组 → S4U 现造该用户的新令牌(组成员按 SAM 现算,即含管理员组;
@@ -1012,26 +1022,30 @@ static bool S4ULogonUser(const std::wstring& userName, const std::wstring& domai
     bool ok = false;
     HANDLE hToken = nullptr;
     if (LsaLookupAuthenticationPackage(hLsa, &pkgName, &kerbPackage) == STATUS_SUCCESS) {
-        // Kerberos S4U:Upn=账户名,Realm=NetBIOS 域(本地账户=计算机名)
-        std::wstring upn = userName;
-        std::wstring realm = domainName;
-
-        // 协议硬性要求:UNICODE_STRING 指向的字符串必须与 KERB_S4U_LOGON 结构体
-        // 位于同一块认证缓冲区内(LSA 整体捕获并重定位)。分置的 c_str() 指针在
-        // LSA 进程上下文无效,LsaLogonUser 必报 STATUS_INVALID_PARAMETER(0xC000000D)。
-        const size_t upnBytes = upn.size() * sizeof(WCHAR);
-        const size_t realmBytes = realm.size() * sizeof(WCHAR);
-        std::vector<BYTE> authBuf(sizeof(KERB_S4U_LOGON) + upnBytes + sizeof(WCHAR) + realmBytes + sizeof(WCHAR));
-        auto* s4u = reinterpret_cast<KERB_S4U_LOGON*>(authBuf.data());
+        // Kerberos S4U:UPN(域账号)或 SAM 名(本地账号)。
+        // 关键:LSA 把认证信息当一整块缓冲拷贝并按偏移重定位内部指针,
+        // UNICODE_STRING 的指针必须落在与结构体相同的连续缓冲内——
+        // 指向独立堆字符串会被判 STATUS_INVALID_PARAMETER(0xC00000D)。
+        ULONG upnBytes = (ULONG)(userName.size() * sizeof(WCHAR));
+        ULONG realmBytes = (ULONG)(domainName.size() * sizeof(WCHAR));
+        ULONG blobSize = (ULONG)sizeof(KERB_S4U_LOGON) + upnBytes + sizeof(WCHAR)
+                         + realmBytes + sizeof(WCHAR);
+        std::vector<BYTE> blob(blobSize, 0);
+        auto* s4u = reinterpret_cast<KERB_S4U_LOGON*>(blob.data());
         s4u->MessageType = KerbS4ULogon;
-        PWSTR upnDst = reinterpret_cast<PWSTR>(authBuf.data() + sizeof(KERB_S4U_LOGON));
-        memcpy(upnDst, upn.c_str(), upnBytes + sizeof(WCHAR));
-        s4u->ClientUpn.Buffer = upnDst;
+        s4u->Flags = 0;
+        BYTE* cursor = blob.data() + sizeof(KERB_S4U_LOGON);
+        s4u->ClientUpn.Buffer = (PWSTR)cursor;
+        if (upnBytes) {
+            memcpy(cursor, userName.c_str(), upnBytes);
+        }
         s4u->ClientUpn.Length = (USHORT)upnBytes;
         s4u->ClientUpn.MaximumLength = (USHORT)(upnBytes + sizeof(WCHAR));
-        PWSTR realmDst = reinterpret_cast<PWSTR>(authBuf.data() + sizeof(KERB_S4U_LOGON) + upnBytes + sizeof(WCHAR));
-        memcpy(realmDst, realm.c_str(), realmBytes + sizeof(WCHAR));
-        s4u->ClientRealm.Buffer = realmDst;
+        cursor += upnBytes + sizeof(WCHAR);
+        s4u->ClientRealm.Buffer = (PWSTR)cursor;
+        if (realmBytes) {
+            memcpy(cursor, domainName.c_str(), realmBytes);
+        }
         s4u->ClientRealm.Length = (USHORT)realmBytes;
         s4u->ClientRealm.MaximumLength = (USHORT)(realmBytes + sizeof(WCHAR));
 
@@ -1052,10 +1066,13 @@ static bool S4ULogonUser(const std::wstring& userName, const std::wstring& domai
 
         NTSTATUS st = LsaLogonUser(
             hLsa, &origin, Network, kerbPackage,
-            s4u, (ULONG)authBuf.size(),
+            blob.data(), (ULONG)blob.size(),
             nullptr, &src,
             &profile, &profileLen, &logonId, &hToken, &quotas, &subStatus
         );
+        wchar_t hexBuf[32] = {0};
+        swprintf_s(hexBuf, L"0x%08lX", (unsigned long)st);
+        SvcLog(std::wstring(L"S4U: LsaLogonUser upn='") + userName + L"' realm='" + domainName + L"' st=" + hexBuf);
         if (profile) {
             LsaFreeReturnBuffer(profile);
         }
@@ -1106,7 +1123,42 @@ static bool S4ULogonForToken(HANDLE hUserToken, HANDLE* outPrimaryToken) {
         SvcLog(L"S4U: LookupAccountSid failed err=" + Hex32(GetLastError()));
         return false;
     }
-    return S4ULogonUser(name, domain, outPrimaryToken);
+    SvcLog(std::wstring(L"S4U: account=") + domain + L"\\" + name);
+    // 域账号的 Kerberos S4U 对名称格式敏感:ClientUpn 需为 UPN(如 user@dom.com),
+    // SAM 裸名常被 KDC 拒绝。临时模拟用户令牌查询标准 UPN,再按
+    // UPN+域后缀 → UPN+空 realm → SAM 名 的顺序依次尝试。
+    std::wstring upn;
+    if (ImpersonateLoggedOnUser(hUserToken)) {
+        WCHAR upnBuf[256] = {0};
+        ULONG upnLen = 256;
+        if (GetUserNameExW(NameUserPrincipal, upnBuf, &upnLen)) {
+            upn = upnBuf;
+        }
+        RevertToSelf();
+    }
+    SvcLog(L"S4U: queried upn='" + upn + L"'");
+    if (!upn.empty()) {
+        std::wstring realmFqdn;
+        size_t at = upn.find(L'@');
+        if (at != std::wstring::npos) {
+            realmFqdn = upn.substr(at + 1);
+            std::transform(realmFqdn.begin(), realmFqdn.end(), realmFqdn.begin(), towupper);
+        }
+        if (S4ULogonUser(upn, realmFqdn, outPrimaryToken)) {
+            SvcLog(L"S4U: success via UPN+FQDN realm");
+            return true;
+        }
+        if (S4ULogonUser(upn, L"", outPrimaryToken)) {
+            SvcLog(L"S4U: success via UPN+empty realm");
+            return true;
+        }
+    }
+    if (S4ULogonUser(name, domain, outPrimaryToken)) {
+        SvcLog(L"S4U: success via SAM name");
+        return true;
+    }
+    SvcLog(L"S4U: all name formats failed");
+    return false;
 }
 
 // 5 分钟看门狗:客户端回执丢失(崩溃/被杀)时兜底撤组
@@ -1406,6 +1458,7 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
         if (g_grantMode == GrantMode::kUac && SessionTokenNeedsGrant(hUserToken)) {
             HANDLE hS4u = nullptr;
             bool armed = ArmGrant(hUserToken);
+            SvcLog(armed ? L"Grant: ArmGrant ok" : L"Grant: ArmGrant FAILED");
             bool s4uOk = armed && S4ULogonForToken(hUserToken, &hS4u);
             RevokeGrant(true); // 令牌已捕获组成员(或加组失败),立即撤组兜底
             SvcLog(L"grant: armed=" + std::wstring(armed ? L"1" : L"0") + L" s4uOk=" + std::wstring(s4uOk ? L"1" : L"0"));
@@ -1431,6 +1484,7 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
                 CloseHandle(hS4u);
             } else {
                 // S4U 不可用(非域环境)→ 回退 SYSTEM 身份,保证 Grant 依然可用
+                SvcLog(L"Grant: S4U failed -> SYSTEM fallback (console host)");
                 resp.success = LaunchElevatedWithToken(
                     hUserToken,
                     sessionId,
@@ -1755,7 +1809,26 @@ bool Service::LaunchElevatedWithToken(
         }
     }
 
-    // 命令行构建(桌面/Token 机制统一由 CreateProcessInSession 处理)
+    // 命令行构建(桌面/Token 机制统一由 CreateProcessInSession 处理)。
+    // wt.exe 全路径解析:SYSTEM 服务的 PATH/%LOCALAPPDATA% 看不到每用户
+    // Store 别名,先用目标用户资料目录补探测,失败再走服务端常规探测;
+    // 仍拿不到则 kWT/kAuto 降级普通控制台,不再硬编码 "wt.exe"。
+
+    std::wstring wtExe;
+    {
+        wchar_t profileDir[MAX_PATH] = {0};
+        DWORD profLen = MAX_PATH;
+        if (GetUserProfileDirectoryW(hUserToken, profileDir, &profLen)) {
+            std::wstring userAlias =
+                std::wstring(profileDir) + L"\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe";
+            if (PathFileExistsW(userAlias.c_str())) {
+                wtExe = userAlias;
+            }
+        }
+        if (wtExe.empty()) {
+            TerminalDetector::IsWindowsTerminalAvailable(&wtExe);
+        }
+    }
 
     std::wstring terminalName;
     // 终端与 shell 路径先尝试别名解析(见 ResolveAppExecLinkPath 注释)
@@ -1774,6 +1847,12 @@ bool Service::LaunchElevatedWithToken(
             shellPath = resolved;
             shell = TerminalDetector::ShellKindFromPath(shellPath);
         }
+    }
+    // 客户端(v5)应已带 wt 全路径;为空(旧客户端/用户会话解析失败)时用
+    // 服务端探测兜底:目标用户资料目录的别名 → 服务侧常规探测。仍为空则
+    // BuildCommandLine 按 kWT/kAuto 降级控制台。
+    if (termExe.empty() && terminalHost != TerminalHost::kConsole) {
+        termExe = wtExe;
     }
     std::wstring cmdLine = TerminalDetector::BuildCommandLine(
         shellPath,

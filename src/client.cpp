@@ -1,4 +1,4 @@
-﻿#include "client.h"
+#include "client.h"
 #include "service.h"
 #include "terminal_detector.h"
 #include <shellapi.h>
@@ -13,11 +13,12 @@ bool Client::Launch(
     ExecMode execMode,
     const std::wstring& customCommand,
     const std::wstring& workingDirectory,
-    std::wstring* outLaunchedTerminal
+    std::wstring* outLaunchedTerminal,
+    DWORD* outPipeError
 ) {
     // 1. 优先通过本形态的命名管道零 UAC 请求后台服务
     bool grantArmed = false;
-    if (LaunchViaPipe(flavor, terminalHost, execMode, customCommand, workingDirectory, outLaunchedTerminal, &grantArmed)) {
+    if (LaunchViaPipe(flavor, terminalHost, execMode, customCommand, workingDirectory, outLaunchedTerminal, &grantArmed, outPipeError)) {
         return true;
     }
 
@@ -27,7 +28,7 @@ bool Client::Launch(
             for (int i = 0; i < 10 && !Service::IsRunning(flavor); ++i) {
                 Sleep(300);
             }
-            if (LaunchViaPipe(flavor, terminalHost, execMode, customCommand, workingDirectory, outLaunchedTerminal, &grantArmed)) {
+            if (LaunchViaPipe(flavor, terminalHost, execMode, customCommand, workingDirectory, outLaunchedTerminal, &grantArmed, outPipeError)) {
                 return true;
             }
         }
@@ -50,7 +51,8 @@ bool Client::LaunchViaPipe(
     const std::wstring& customCommand,
     const std::wstring& workingDirectory,
     std::wstring* outLaunchedTerminal,
-    bool* outGrantArmed
+    bool* outGrantArmed,
+    DWORD* outPipeError
 ) {
     const FlavorInfo& fl = GetFlavorInfo(flavor);
 
@@ -125,6 +127,11 @@ bool Client::LaunchViaPipe(
         if (resp.errorCode == ERROR_ELEVATION_REQUIRED && outGrantArmed) {
             *outGrantArmed = true;
         }
+        if (outPipeError) {
+            // 服务端明确回应(拒绝/启动失败/Grant 信号):把原因带给调用方,
+            // 不再静默丢失——失败弹窗可据此提示具体错误码。
+            *outPipeError = resp.errorCode;
+        }
     }
 
     return false;
@@ -148,8 +155,12 @@ bool Client::LaunchFallback(
         effectiveWorkDir = curDir;
     }
 
-    bool useWT = (terminalHost == TerminalHost::kWT) ||
-                 (terminalHost == TerminalHost::kAuto && TerminalDetector::IsWindowsTerminalAvailable());
+    // Windows Terminal 仅在解析到全路径时尝试:裸别名 "wt.exe" 的 PATH 命中
+    // 依赖调用者环境(每用户 WindowsApps 目录不在提权/SYSTEM 的 PATH 里),
+    // 且 Store 应用别名经 runas 提权会被 Windows 拒绝。
+    std::wstring wtPath;
+    bool useWT = (terminalHost != TerminalHost::kConsole) &&
+                 TerminalDetector::IsWindowsTerminalAvailable(&wtPath);
     // 与服务端同规则:WT 路径原文(交由 wt 重组引号),裸控制台路径外层保护
     std::wstring shellArgs = TerminalDetector::BuildShellArgs(shell.kind, execMode, customCommand, /*wrapCmdCommand=*/!useWT);
 
@@ -175,12 +186,18 @@ bool Client::LaunchFallback(
         hInst = ShellExecuteW(
             nullptr,
             L"runas",
-            L"wt.exe",
+            wtPath.c_str(),
             params.c_str(),
             effectiveWorkDir.empty() ? nullptr : effectiveWorkDir.c_str(),
             SW_SHOWNORMAL
         );
-    } else {
+    }
+
+    if (reinterpret_cast<INT_PTR>(hInst) <= 32) {
+        // WT 不可用或经 runas 拉起失败:降级为直接以管理员打开 shell 控制台,
+        // 兜底永远可用,不再整体失败。
+        useWT = false;
+        hInst = nullptr;
         if (outLaunchedTerminal) {
             if (shell.kind == ShellKind::kPowerShell) {
                 *outLaunchedTerminal = L"PowerShell (Fallback RunAs)";

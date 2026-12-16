@@ -525,11 +525,15 @@ int WINAPI wWinMain(
     std::wstring workDir = curDir;
 
     // 7. 启动
-    bool success = Client::Launch(flavor, terminalHost, execMode, customCommand, workDir, nullptr);
+    DWORD pipeError = 0;
+    bool success = Client::Launch(flavor, terminalHost, execMode, customCommand, workDir, nullptr, &pipeError);
 
     if (!success) {
         std::wstring msg = L"未能成功启动管理员终端。\n提示:如果是首次运行,请先执行 " +
                            std::wstring(fl.exeName) + L" --install 安装后台服务。";
+        if (pipeError != 0) {
+            msg += L"\n后台服务返回错误码: " + std::to_wstring(pipeError);
+        }
         MessageBoxW(nullptr, msg.c_str(), L"ACMD 启动失败", MB_ICONERROR | MB_OK);
         return 1;
     }

@@ -3,6 +3,17 @@ chcp 65001 >nul
 title ACMD Build Script
 echo [ACMD] Building Release x64...
 
+REM Refuse to build from a dirty tree: the version string would be marked
+REM "-dirty" and half-finished builds keep getting deployed across machines.
+REM To override intentionally: set ALLOW_DIRTY=1
+set "GIT_DIRTY="
+for /f "delims=" %%i in ('git status --porcelain') do set "GIT_DIRTY=1"
+if defined GIT_DIRTY if /i not "%ALLOW_DIRTY%"=="1" (
+    echo [ERROR] Working tree has uncommitted changes. Commit or stash first.
+    echo         To override intentionally: set ALLOW_DIRTY=1
+    exit /b 1
+)
+
 REM Auto-detect MSBuild via vswhere or fallback paths
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 if exist "%VSWHERE%" (

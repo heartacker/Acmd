@@ -1,4 +1,4 @@
-﻿#include "terminal_detector.h"
+#include "terminal_detector.h"
 #include <filesystem>
 #include <cwctype>
 #include <shlwapi.h>
@@ -303,13 +303,13 @@ std::wstring TerminalDetector::BuildCommandLine(
     std::wstring* outTerminalName
 ) {
     bool useWT = false;
-    if (host == TerminalHost::kWT) {
-        useWT = true;
-    } else if (host == TerminalHost::kConsole) {
+    if (host == TerminalHost::kConsole) {
         useWT = false;
     } else {
-        // 服务端(SYSTEM 上下文)看不到用户级 wt 别名;客户端传入的完整路径优先
-        useWT = !terminalExePath.empty() || IsWindowsTerminalAvailable();
+        // kWT 强制与 kAuto 均以解析出的 wt 全路径为准(客户端用户会话解析 +
+        // 服务端别名→真实exe 解析);拿不到时降级普通控制台,SYSTEM 服务环境
+        // 解析不到每用户别名,硬编码 "wt.exe" 会直接 ERROR_FILE_NOT_FOUND。
+        useWT = !terminalExePath.empty();
     }
 
     // WT 路径:原文交由 wt 的 argv 重组正确加引号;裸控制台路径:cmd /c 引号规则
@@ -329,7 +329,7 @@ std::wstring TerminalDetector::BuildCommandLine(
 
     std::wstring cmdLine;
     if (useWT) {
-        cmdLine = L"\"" + (terminalExePath.empty() ? std::wstring(L"wt.exe") : terminalExePath) + L"\"";
+        cmdLine = L"\"" + terminalExePath + L"\"";
         if (!workingDirectory.empty()) {
             cmdLine += L" -d \"" + workingDirectory + L"\"";
         }

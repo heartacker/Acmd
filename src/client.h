@@ -15,7 +15,8 @@ public:
         ExecMode execMode = ExecMode::kInteractive,
         const std::wstring& customCommand = L"",
         const std::wstring& workingDirectory = L"",
-        std::wstring* outLaunchedTerminal = nullptr
+        std::wstring* outLaunchedTerminal = nullptr,
+        DWORD* outPipeError = nullptr
     );
 
     // 零 UAC 自我更新:请求本形态服务以管理员权限重启调用方自身 exe 并附加参数。
@@ -41,7 +42,8 @@ private:
         const std::wstring& customCommand,
         const std::wstring& workingDirectory,
         std::wstring* outLaunchedTerminal,
-        bool* outGrantArmed = nullptr
+        bool* outGrantArmed = nullptr,
+        DWORD* outPipeError = nullptr
     );
 
     // Grant(kUac)回执(协议 v4):通知服务端 runas 领牌已完成,撤销瞬时加组。

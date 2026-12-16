@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include <windows.h>
 #include <string>
 #include "flavor.h"
@@ -42,7 +42,11 @@ public:
     // 做 argv 解析并重组引号,双层引号会被拆坏,原文交由 wt 重 quoted 才正确)。
     static std::wstring BuildShellArgs(ShellKind shell, ExecMode execMode, const std::wstring& customCommand, bool wrapCmdCommand = false);
 
-    // 构建最终完整命令行(含宿主选择:wt.exe 或直接 shell)
+    // 构建最终完整命令行(含宿主选择:wt.exe 或直接 shell)。
+    // terminalExePath:客户端在用户会话解析的 wt.exe 全路径(v5 协议,可为
+    // 每用户 Store 别名,服务端再做别名→真实exe 解析)。SYSTEM 服务的 PATH 与
+    // %LOCALAPPDATA% 看不到每用户 Store 别名,若两轮解析都拿不到全路径,
+    // kWT/kAuto 一律降级普通控制台,而非硬编码 "wt.exe" 撞 ERROR_FILE_NOT_FOUND。
     static std::wstring BuildCommandLine(
         const std::wstring& shellPath,
         ShellKind shell,
