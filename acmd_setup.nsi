@@ -1,4 +1,4 @@
-﻿; ==============================================================================
+; ==============================================================================
 ; ACMD / APWSH Installer Script (NSIS 3.x)
 ; 同一份二进制,两种完全独立的形态:
 ;   acmd  -> ACMDService  (%ProgramFiles%\ACMD\acmd.exe)
@@ -111,24 +111,28 @@ Function FlavorPageCreate
         Abort
     ${EndIf}
 
-    ${NSD_CreateLabel} 0 0 100% 24u "选择要安装的命令(各形态完全独立,可同时安装):"
+    ${NSD_CreateLabel} 0 0 100% 12u "选择要安装的命令(各形态完全独立,可同时安装):"
     Pop $0
 
-    ${NSD_CreateCheckbox} 0 32u 100% 12u "acmd —— 秒开管理员 CMD (cmd 习惯: /c /k)"
+    ${NSD_CreateCheckbox} 0 16u 100% 12u "acmd —— 秒开管理员 CMD (cmd 习惯: /c /k)"
     Pop $InstCmd
-    ${NSD_CreateCheckbox} 0 48u 100% 12u "apwsh —— 秒开管理员 PowerShell (pwsh 习惯: -Command / -NoExit / -File)"
+    ${NSD_CreateCheckbox} 0 30u 100% 12u "apwsh —— 秒开管理员 PowerShell (pwsh 习惯: -Command / -NoExit / -File)"
     Pop $InstPwsh
-    ${NSD_CreateCheckbox} 0 64u 100% 12u "abash —— 秒开管理员 Git Bash (bash 习惯: -c / -i;需 Git for Windows)"
+    ${NSD_CreateCheckbox} 0 44u 100% 12u "abash —— 秒开管理员 Git Bash (bash 习惯: -c / -i;需 Git for Windows)"
     Pop $InstBash
 
+    ; WT 开关:默认不勾(部分机器打包应用窗口异常,控制台宿主稳定)
+    ${NSD_CreateCheckbox} 0 62u 100% 12u "使用 Windows Terminal 作为提权终端(实验性:部分机器窗口无法显示,默认关闭)"
+    Pop $UseWTBox
+
     ; Grant 模式选择(标准用户免密提权;⚠ 等同本地提权后门,仅限自有受控机器)
-    ${NSD_CreateLabel} 0 88u 100% 24u "Grant 模式 —— 让标准用户也能免密开高权限终端(⚠ 等同本地提权后门,仅限自有受控机器):"
+    ${NSD_CreateLabel} 0 80u 100% 24u "Grant 模式 —— 让标准用户也能免密开高权限终端(⚠ 等同本地提权后门,仅限自有受控机器):"
     Pop $0
-    ${NSD_CreateRadioButton} 0 112u 100% 12u "关闭(默认)"
+    ${NSD_CreateRadioButton} 0 106u 100% 12u "关闭(默认)"
     Pop $GrantOff
-    ${NSD_CreateRadioButton} 0 126u 100% 12u "kUac —— 免密拿'你本人身份'的管理员终端(需域环境;无域自动回退 SYSTEM)"
+    ${NSD_CreateRadioButton} 0 120u 100% 12u "kUac —— 免密拿'你本人身份'的管理员终端(需域环境;无域自动回退 SYSTEM)"
     Pop $GrantUac
-    ${NSD_CreateRadioButton} 0 140u 100% 12u "kSystem —— 直接 SYSTEM 身份终端(零弹窗,域认证失效)"
+    ${NSD_CreateRadioButton} 0 134u 100% 12u "kSystem —— 直接 SYSTEM 身份终端(零弹窗,域认证失效)"
     Pop $GrantSys
 
     ; WT 开关:默认不勾(部分机器打包应用窗口异常,控制台宿主稳定)
