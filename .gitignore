@@ -481,3 +481,6 @@ localtest/
 test_*.txt
 *.test
 acmd_setup.exe
+
+# build.bat 的输出重定向(先于脏树检查创建,需忽略)
+build_out.txt
