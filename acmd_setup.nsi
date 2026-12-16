@@ -36,6 +36,8 @@ Var GrantSys
 Var GrantSel
 Var GrantSuffix
 Var StopWait
+Var UseWT
+Var UseWTBox
 
 Name "${PRODUCT_FULL_NAME}"
 OutFile "acmd_setup.exe"
@@ -129,6 +131,10 @@ Function FlavorPageCreate
     ${NSD_CreateRadioButton} 0 140u 100% 12u "kSystem —— 直接 SYSTEM 身份终端(零弹窗,域认证失效)"
     Pop $GrantSys
 
+    ; WT 开关:默认不勾(部分机器打包应用窗口异常,控制台宿主稳定)
+    ${NSD_CreateCheckbox} 0 164u 100% 12u "使用 Windows Terminal 作为提权终端(实验性:部分机器窗口无法显示,默认关闭)"
+    Pop $UseWTBox
+
     ; 默认勾选 acmd;返回本页时恢复上次选择
     ${If} $InstCmd == ""
         StrCpy $InstCmd 1
@@ -161,6 +167,14 @@ Function FlavorPageCreate
         ${NSD_Check} $GrantSys
     ${EndIf}
 
+    ; WT 开关默认关闭;返回本页时恢复上次选择
+    ${If} $UseWT == ""
+        StrCpy $UseWT 0
+    ${EndIf}
+    ${If} $UseWT == 1
+        ${NSD_Check} $UseWTBox
+    ${EndIf}
+
     nsDialogs::Show
 FunctionEnd
 
@@ -191,6 +205,9 @@ Function FlavorPageLeave
         StrCpy $GrantSel 2
         StrCpy $GrantSuffix " -grantsystem"
     ${EndIf}
+
+    ${NSD_GetState} $UseWTBox $7
+    StrCpy $UseWT $7
 FunctionEnd
 
 ; ------------------------------------------------------------------------------
@@ -199,6 +216,9 @@ FunctionEnd
 Section "MainSection" SEC01
     SetOverwrite on
     SetShellVarContext all
+
+    ; 终端宿主开关写入注册表:客户端启动时读取(不勾 = 提权终端一律控制台宿主)
+    WriteRegDWORD HKLM "SOFTWARE\ACMD" "UseWT" $UseWT
 
     ${If} $InstCmd == 1
         Call InstallAcmdFlavor
@@ -345,6 +365,10 @@ Section "Uninstall"
     nsExec::Exec 'sc delete APWSHService'
     nsExec::Exec 'sc stop ABASHService'
     nsExec::Exec 'sc delete ABASHService'
+
+    ; 1b. 清理终端宿主开关
+    DeleteRegValue HKLM "SOFTWARE\ACMD" "UseWT"
+    DeleteRegKey /ifempty HKLM "SOFTWARE\ACMD"
 
     ; 2. 删除快捷方式
     Delete "$SMPROGRAMS\${PRODUCT_NAME}\Acmd.lnk"

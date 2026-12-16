@@ -1,4 +1,4 @@
-﻿#include <windows.h>
+#include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <cwctype>
@@ -403,6 +403,18 @@ int WINAPI wWinMain(
             } else if (MatchExecSwitch(flavor, arg, &execMode, &isFileSwitch)) {
                 cmdSwitchArgIndex = static_cast<int>(i);
             }
+        }
+    }
+
+    // 安装器开关:HKLM\SOFTWARE\ACMD\UseWT(安装页勾选"使用 Windows Terminal",
+    // 默认不勾 = 提权终端一律控制台宿主,规避部分机器打包应用窗口异常)。
+    // 显式 --wt/--console 参数优先于该开关。
+    if (terminalHost == TerminalHost::kAuto) {
+        DWORD useWt = 0;
+        DWORD cb = sizeof(useWt);
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ACMD", L"UseWT",
+                         RRF_RT_REG_DWORD, nullptr, &useWt, &cb) != ERROR_SUCCESS || useWt != 1) {
+            terminalHost = TerminalHost::kConsole;
         }
     }
 
