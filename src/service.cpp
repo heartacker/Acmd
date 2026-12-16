@@ -14,6 +14,12 @@
 #include <thread>
 #include <vector>
 #include <filesystem>
+#include <mutex>
+#include <algorithm>
+#ifndef SECURITY_WIN32
+#define SECURITY_WIN32
+#endif
+#include <security.h>   // GetUserNameExW / NameUserPrincipal(S4U UPN 解析;内含 sspi/secext)
 
 #pragma comment(lib, "wtsapi32.lib")
 #pragma comment(lib, "userenv.lib")
@@ -935,6 +941,35 @@ static void RevokeGrant(bool removeMembership) {
 
 // ---------------------------------------------------------------------------
 // S4U 登录(Grant kUac 的令牌来源)
+// 轻量诊断日志:Grant/S4U 链路失败不再静默(SYSTEM 可写,管理员可读,尽力而为)。
+static void SvcLog(const std::wstring& msg) {
+    static std::mutex s_logMtx;
+    std::lock_guard<std::mutex> lock(s_logMtx);
+    const std::wstring dir = L"C:\\ProgramData\\ACMD";
+    const std::wstring path = dir + L"\\service.log";
+    // 超 1MB 直接重建,避免无限增长
+    WIN32_FILE_ATTRIBUTE_DATA fad = {0};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad) &&
+        fad.nFileSizeHigh == 0 && fad.nFileSizeLow > 1024 * 1024) {
+        DeleteFileW(path.c_str());
+    }
+    CreateDirectoryW(dir.c_str(), nullptr);
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    SYSTEMTIME st = {0};
+    GetLocalTime(&st);
+    wchar_t line[1600] = {0};
+    swprintf_s(line, L"[%04u-%02u-%02u %02u:%02u:%02u.%03u pid=%lu] %s\r\n",
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+               st.wMilliseconds, GetCurrentProcessId(), msg.c_str());
+    DWORD written = 0;
+    WriteFile(h, line, (DWORD)(wcslen(line) * sizeof(WCHAR)), &written, nullptr);
+    CloseHandle(h);
+}
+
 // 背景:UAC 的管理员判定基于用户登录时的令牌快照,登录后再加组对 UAC 无效
 // (runas 仍会要管理员密码)。因此 kUac 不再走"客户端 runas 领牌",改为:
 // 服务端瞬时加组 → S4U 现造该用户的新令牌(组成员按 SAM 现算,即含管理员组;
@@ -954,6 +989,7 @@ static bool S4ULogonUser(const std::wstring& userName, const std::wstring& domai
     procName.MaximumLength = procName.Length + 1;
     ULONG lsaMode = 0;
     if (LsaRegisterLogonProcess(&procName, &hLsa, reinterpret_cast<PLSA_OPERATIONAL_MODE>(&lsaMode)) != STATUS_SUCCESS) {
+        SvcLog(L"S4U: LsaRegisterLogonProcess failed");
         return false;
     }
 
@@ -999,6 +1035,9 @@ static bool S4ULogonUser(const std::wstring& userName, const std::wstring& domai
             nullptr, &src,
             &profile, &profileLen, &logonId, &hToken, &quotas, &subStatus
         );
+        wchar_t hexBuf[32] = {0};
+        swprintf_s(hexBuf, L"0x%08lX", (unsigned long)st);
+        SvcLog(std::wstring(L"S4U: LsaLogonUser upn='") + upn + L"' realm='" + realm + L"' st=" + hexBuf);
         if (profile) {
             LsaFreeReturnBuffer(profile);
         }
@@ -1042,7 +1081,42 @@ static bool S4ULogonForToken(HANDLE hUserToken, HANDLE* outPrimaryToken) {
     if (!LookupAccountSidW(nullptr, tu->User.Sid, name, &nameLen, domain, &domainLen, &use)) {
         return false;
     }
-    return S4ULogonUser(name, domain, outPrimaryToken);
+    SvcLog(std::wstring(L"S4U: account=") + domain + L"\\" + name);
+    // 域账号的 Kerberos S4U 对名称格式敏感:ClientUpn 需为 UPN(如 user@dom.com),
+    // SAM 裸名常被 KDC 拒绝。临时模拟用户令牌查询标准 UPN,再按
+    // UPN+域后缀 → UPN+空 realm → SAM 名 的顺序依次尝试。
+    std::wstring upn;
+    if (ImpersonateLoggedOnUser(hUserToken)) {
+        WCHAR upnBuf[256] = {0};
+        ULONG upnLen = 256;
+        if (GetUserNameExW(NameUserPrincipal, upnBuf, &upnLen)) {
+            upn = upnBuf;
+        }
+        RevertToSelf();
+    }
+    SvcLog(L"S4U: queried upn='" + upn + L"'");
+    if (!upn.empty()) {
+        std::wstring realmFqdn;
+        size_t at = upn.find(L'@');
+        if (at != std::wstring::npos) {
+            realmFqdn = upn.substr(at + 1);
+            std::transform(realmFqdn.begin(), realmFqdn.end(), realmFqdn.begin(), towupper);
+        }
+        if (S4ULogonUser(upn, realmFqdn, outPrimaryToken)) {
+            SvcLog(L"S4U: success via UPN+FQDN realm");
+            return true;
+        }
+        if (S4ULogonUser(upn, L"", outPrimaryToken)) {
+            SvcLog(L"S4U: success via UPN+empty realm");
+            return true;
+        }
+    }
+    if (S4ULogonUser(name, domain, outPrimaryToken)) {
+        SvcLog(L"S4U: success via SAM name");
+        return true;
+    }
+    SvcLog(L"S4U: all name formats failed");
+    return false;
 }
 
 // 5 分钟看门狗:客户端回执丢失(崩溃/被杀)时兜底撤组
@@ -1329,6 +1403,7 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
         if (g_grantMode == GrantMode::kUac && SessionTokenNeedsGrant(hUserToken)) {
             HANDLE hS4u = nullptr;
             bool armed = ArmGrant(hUserToken);
+            SvcLog(armed ? L"Grant: ArmGrant ok" : L"Grant: ArmGrant FAILED");
             bool s4uOk = armed && S4ULogonForToken(hUserToken, &hS4u);
             RevokeGrant(true); // 令牌已捕获组成员(或加组失败),立即撤组兜底
             if (s4uOk) {
@@ -1351,6 +1426,7 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
                 CloseHandle(hS4u);
             } else {
                 // S4U 不可用(非域环境)→ 回退 SYSTEM 身份,保证 Grant 依然可用
+                SvcLog(L"Grant: S4U failed -> SYSTEM fallback (console host)");
                 resp.success = LaunchElevatedWithToken(
                     hUserToken,
                     sessionId,
