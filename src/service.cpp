@@ -1812,13 +1812,21 @@ bool Service::LaunchElevatedWithToken(
         hUserToken, hUserToken, sessionId, cmdLine, workingDirectory, outErrorCode,
         watchWtExit ? &hSpawned : nullptr);
     if (ok && watchWtExit && terminalHost == TerminalHost::kWT && execMode != ExecMode::kCloseAfterRun && hSpawned) {
-        // WT 秒退看门狗:S4U(网络型登录)令牌下,部分机器的打包应用启动即退
-        // (created=1 但窗口从不出现,进程直接消失)。观察 2.5s:已退出 = 窗口没
-        // 出来,自动改用控制台宿主重拉,保证任何机器都拿到可用终端;WT 正常
-        // 存活的机器仅响应晚 2.5s,窗口不受任何影响。
+        // WT 窗口存活看门狗:S4U(网络型登录)令牌下,部分机器的打包应用窗口
+        // 创建失败,且有两种形态:启动即崩(进程消失)/ 活着但永远不建窗。
+        // 检测 = 秒退观察(2.5s)+ WaitForInputIdle(5s 内无窗口进入输入空闲
+        // = 没有创建任何可见窗)→ 任一命中即自动改用控制台宿主重拉,任何
+        // 机器都保底可用;WT 正常的机器仅响应晚数秒,窗口不受任何影响。
         DWORD w = WaitForSingleObject(hSpawned, 2500);
-        if (w == WAIT_OBJECT_0) {
-            SvcLog(L"launch: wt exited within 2.5s (no window), fallback to console host");
+        bool dead = (w == WAIT_OBJECT_0);
+        bool noWindow = false;
+        if (!dead) {
+            noWindow = (WaitForInputIdle(hSpawned, 5000) == WAIT_TIMEOUT);
+        }
+        if (dead || noWindow) {
+            SvcLog(dead
+                ? L"launch: wt exited within 2.5s (crash), fallback to console host"
+                : L"launch: wt created no window in 5s (input-idle timeout), fallback to console host");
             std::wstring fbName;
             std::wstring fbCmd = TerminalDetector::BuildCommandLine(
                 shellPath, shell, TerminalHost::kConsole, execMode, customCommand,
