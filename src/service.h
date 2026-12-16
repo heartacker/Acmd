@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <windows.h>
 #include <string>
 #include <atomic>
@@ -91,7 +91,8 @@ private:
         const std::wstring& terminalExePath,
         std::wstring* outLaunchedTerminal,
         DWORD* outErrorCode,
-        bool useServiceToken = false);
+        bool useServiceToken = false,
+        bool watchWtExit = false);
 
     static void SetSvcStatus(DWORD dwCurrentState, DWORD dwWin32ExitCode, DWORD dwWaitHint);
 

@@ -1211,6 +1211,7 @@ static bool CreateProcessInSession(
     const std::wstring& cmdLine,
     const std::wstring& workingDirectory,
     DWORD* outErrorCode
+    , HANDLE* outProcess
 ) {
     // 1. 提取 Linked Token(拆分提权的管理员 Token);无拆分 Token(禁用 UAC 或本就是管理员)时直接用原 Token
     TOKEN_LINKED_TOKEN linkedToken = {0};
@@ -1266,7 +1267,11 @@ static bool CreateProcessInSession(
     if (!created) {
         if (outErrorCode) *outErrorCode = GetLastError();
     } else {
-        CloseHandle(pi.hProcess);
+        if (outProcess) {
+            *outProcess = pi.hProcess; // 句柄所有权移交调用者(看门狗需要观察退出)
+        } else {
+            CloseHandle(pi.hProcess);
+        }
         CloseHandle(pi.hThread);
         if (outErrorCode) *outErrorCode = ERROR_SUCCESS;
     }
@@ -1318,7 +1323,7 @@ static bool RelaunchClientElevated(
         *outLaunchedExe = clientExe;
     }
 
-    return CreateProcessInSession(hUserToken, hUserToken, sessionId, cmdLine, std::wstring(), outErrorCode);
+    return CreateProcessInSession(hUserToken, hUserToken, sessionId, cmdLine, std::wstring(), outErrorCode, nullptr);
 }
 
 void Service::HandlePipeConnection(HANDLE hPipe) {
@@ -1416,7 +1421,8 @@ void Service::HandlePipeConnection(HANDLE hPipe) {
                     std::wstring(req.terminalExePath),
                     &launchedTerm,
                     &errCode,
-                    false
+                    false,
+                    true
                 );
                 resp.errorCode = errCode;
                 if (resp.success) {
@@ -1722,7 +1728,8 @@ bool Service::LaunchElevatedWithToken(
     const std::wstring& terminalExePath,
     std::wstring* outLaunchedTerminal,
     DWORD* outErrorCode,
-    bool useServiceToken
+    bool useServiceToken,
+    bool watchWtExit
 ) {
     // 5. shell 路径:客户端在用户会话解析的完整路径优先(能看到用户级 pwsh),
     //    无效时在本服务上下文重新解析(含 pwsh → powershell → cmd 回退链)
@@ -1791,7 +1798,7 @@ bool Service::LaunchElevatedWithToken(
             if (outErrorCode) *outErrorCode = GetLastError();
             return false;
         }
-        bool ok = CreateProcessInSession(hSvcToken, hUserToken, sessionId, cmdLine, workingDirectory, outErrorCode);
+        bool ok = CreateProcessInSession(hSvcToken, hUserToken, sessionId, cmdLine, workingDirectory, outErrorCode, nullptr);
         CloseHandle(hSvcToken);
         if (ok && outLaunchedTerminal) {
             *outLaunchedTerminal += L" (SYSTEM 身份)";
@@ -1799,8 +1806,33 @@ bool Service::LaunchElevatedWithToken(
         return ok;
     }
 
-    // Linked Token → Primary Token → 绑定会话 → CreateProcessAsUserW 零 UAC 拉起
-    return CreateProcessInSession(hUserToken, hUserToken, sessionId, cmdLine, workingDirectory, outErrorCode);
+    // Linked Token / S4U Token → Primary Token → 绑定会话 → CreateProcessAsUserW 零 UAC 拉起
+    HANDLE hSpawned = nullptr;
+    bool ok = CreateProcessInSession(
+        hUserToken, hUserToken, sessionId, cmdLine, workingDirectory, outErrorCode,
+        watchWtExit ? &hSpawned : nullptr);
+    if (ok && watchWtExit && terminalHost == TerminalHost::kWT && execMode != ExecMode::kCloseAfterRun && hSpawned) {
+        // WT 秒退看门狗:S4U(网络型登录)令牌下,部分机器的打包应用启动即退
+        // (created=1 但窗口从不出现,进程直接消失)。观察 2.5s:已退出 = 窗口没
+        // 出来,自动改用控制台宿主重拉,保证任何机器都拿到可用终端;WT 正常
+        // 存活的机器仅响应晚 2.5s,窗口不受任何影响。
+        DWORD w = WaitForSingleObject(hSpawned, 2500);
+        if (w == WAIT_OBJECT_0) {
+            SvcLog(L"launch: wt exited within 2.5s (no window), fallback to console host");
+            std::wstring fbName;
+            std::wstring fbCmd = TerminalDetector::BuildCommandLine(
+                shellPath, shell, TerminalHost::kConsole, execMode, customCommand,
+                workingDirectory, termExe, &fbName);
+            if (outLaunchedTerminal) {
+                *outLaunchedTerminal = fbName;
+            }
+            ok = CreateProcessInSession(hUserToken, hUserToken, sessionId, fbCmd, workingDirectory, outErrorCode, nullptr);
+        }
+    }
+    if (hSpawned) {
+        CloseHandle(hSpawned);
+    }
+    return ok;
 }
 
 } // namespace ACMD

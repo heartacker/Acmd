@@ -1,4 +1,4 @@
-@echo off
+﻿@echo off
 chcp 65001 >nul
 title ACMD Build Script
 echo [ACMD] Building Release x64...

@@ -1,4 +1,4 @@
-#include "client.h"
+﻿#include "client.h"
 #include "service.h"
 #include "terminal_detector.h"
 #include <shellapi.h>

@@ -1,4 +1,4 @@
-#include "terminal_detector.h"
+﻿#include "terminal_detector.h"
 #include <filesystem>
 #include <cwctype>
 #include <shlwapi.h>

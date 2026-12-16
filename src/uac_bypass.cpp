@@ -1,4 +1,4 @@
-#include "uac_bypass.h"
+﻿#include "uac_bypass.h"
 #include <shlobj.h>
 #include <shellapi.h>
 
