@@ -56,6 +56,9 @@ if "%MAKENSIS%"=="" if exist "D:\Program Files\NSIS\makensis.exe" set "MAKENSIS=
 
 if "%MAKENSIS%"=="" goto :no_nsis
 
+rem NSIS(Unicode true)要求脚本带 UTF-8 BOM;补丁工具编辑可能剥掉 BOM,这里兜底恢复
+powershell -NoProfile -Command "$p='%~dp0acmd_setup.nsi'; $b=[IO.File]::ReadAllBytes($p); if ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) { exit 0 }; $t=[IO.File]::ReadAllText($p,(New-Object Text.UTF8Encoding $false)); [IO.File]::WriteAllText($p,$t,(New-Object Text.UTF8Encoding $true))"
+
 echo [ACMD] Packaging NSIS installer: acmd_setup.exe ...
 "%MAKENSIS%" /V2 "%~dp0acmd_setup.nsi"
 if %errorlevel% equ 0 (
