@@ -1001,18 +1001,32 @@ static bool S4ULogonUser(const std::wstring& userName, const std::wstring& domai
     bool ok = false;
     HANDLE hToken = nullptr;
     if (LsaLookupAuthenticationPackage(hLsa, &pkgName, &kerbPackage) == STATUS_SUCCESS) {
-        // Kerberos S4U:Upn=账户名,Realm=NetBIOS 域(本地账户=计算机名)
-        std::wstring upn = userName;
-        std::wstring realm = domainName;
-
-        KERB_S4U_LOGON s4u = {0};
-        s4u.MessageType = KerbS4ULogon;
-        s4u.ClientUpn.Buffer = (PWSTR)upn.c_str();
-        s4u.ClientUpn.Length = (USHORT)(upn.size() * sizeof(WCHAR));
-        s4u.ClientUpn.MaximumLength = s4u.ClientUpn.Length + sizeof(WCHAR);
-        s4u.ClientRealm.Buffer = (PWSTR)realm.c_str();
-        s4u.ClientRealm.Length = (USHORT)(realm.size() * sizeof(WCHAR));
-        s4u.ClientRealm.MaximumLength = s4u.ClientRealm.Length + sizeof(WCHAR);
+        // Kerberos S4U:UPN(域账号)或 SAM 名(本地账号)。
+        // 关键:LSA 把认证信息当一整块缓冲拷贝并按偏移重定位内部指针,
+        // UNICODE_STRING 的指针必须落在与结构体相同的连续缓冲内——
+        // 指向独立堆字符串会被判 STATUS_INVALID_PARAMETER(0xC00000D)。
+        ULONG upnBytes = (ULONG)(userName.size() * sizeof(WCHAR));
+        ULONG realmBytes = (ULONG)(domainName.size() * sizeof(WCHAR));
+        ULONG blobSize = (ULONG)sizeof(KERB_S4U_LOGON) + upnBytes + sizeof(WCHAR)
+                         + realmBytes + sizeof(WCHAR);
+        std::vector<BYTE> blob(blobSize, 0);
+        auto* s4u = reinterpret_cast<KERB_S4U_LOGON*>(blob.data());
+        s4u->MessageType = KerbS4ULogon;
+        s4u->Flags = 0;
+        BYTE* cursor = blob.data() + sizeof(KERB_S4U_LOGON);
+        s4u->ClientUpn.Buffer = (PWSTR)cursor;
+        if (upnBytes) {
+            memcpy(cursor, userName.c_str(), upnBytes);
+        }
+        s4u->ClientUpn.Length = (USHORT)upnBytes;
+        s4u->ClientUpn.MaximumLength = (USHORT)(upnBytes + sizeof(WCHAR));
+        cursor += upnBytes + sizeof(WCHAR);
+        s4u->ClientRealm.Buffer = (PWSTR)cursor;
+        if (realmBytes) {
+            memcpy(cursor, domainName.c_str(), realmBytes);
+        }
+        s4u->ClientRealm.Length = (USHORT)realmBytes;
+        s4u->ClientRealm.MaximumLength = (USHORT)(realmBytes + sizeof(WCHAR));
 
         LSA_STRING origin = {0};
         origin.Buffer = const_cast<PCHAR>("ACMD Grant");
@@ -1031,13 +1045,13 @@ static bool S4ULogonUser(const std::wstring& userName, const std::wstring& domai
 
         NTSTATUS st = LsaLogonUser(
             hLsa, &origin, Network, kerbPackage,
-            &s4u, sizeof(s4u),
+            blob.data(), (ULONG)blob.size(),
             nullptr, &src,
             &profile, &profileLen, &logonId, &hToken, &quotas, &subStatus
         );
         wchar_t hexBuf[32] = {0};
         swprintf_s(hexBuf, L"0x%08lX", (unsigned long)st);
-        SvcLog(std::wstring(L"S4U: LsaLogonUser upn='") + upn + L"' realm='" + realm + L"' st=" + hexBuf);
+        SvcLog(std::wstring(L"S4U: LsaLogonUser upn='") + userName + L"' realm='" + domainName + L"' st=" + hexBuf);
         if (profile) {
             LsaFreeReturnBuffer(profile);
         }
